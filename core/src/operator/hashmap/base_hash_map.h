@@ -581,38 +581,6 @@ public:
         return InsertResult<ValueType>(slots[pos].GetValue(), inserted);
     }
 
-    // -----------------------------------------------------------------------
-    // OmniSubOperator keyHasher micro-operator integration (design doc §6.6).
-    // EmplaceWithHash / FindWithHash: "addition without modifying existing"
-    // — callers pass a pre-computed hash (batch-computed via micro-op).
-    // -----------------------------------------------------------------------
-    template <typename T> ALWAYS_INLINE InsertResult<ValueType> EmplaceWithHash(
-        T &&key, size_t hashValue)
-    {
-        // Rehash() moves slots using the CACHED hashVal (see RehashSlot /
-        // GetHashVal), so externally-hashed entries stay consistent.
-        if (NeedRehash()) {
-            Rehash();
-        }
-        bool inserted = false;
-        auto pos = FindPosition(key, hashValue, inserted);
-        if (LIKELY(inserted)) {
-            new (&slots[pos]) Slot(std::forward<T>(key));
-            identifiers[pos] = (h2_t)H2(hashValue);
-            ++elementsSize;
-        }
-        slots[pos].SetHashVal(hashValue);
-        return InsertResult<ValueType>(slots[pos].GetValue(), inserted);
-    }
-
-    ALWAYS_INLINE size_t FindWithHash(const KeyType &key, size_t hashValue)
-    {
-        return FindPosition(key, hashValue);
-    }
-    // -----------------------------------------------------------------------
-    // End OmniSubOperator integration.
-    // -----------------------------------------------------------------------
-
     // key can be any data
     template <typename T> InsertResult<ValueType> EmplaceNullValue(T &&key)
     {

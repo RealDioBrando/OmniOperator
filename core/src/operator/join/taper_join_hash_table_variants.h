@@ -376,6 +376,21 @@ public:
                         isByteStringType(buildKeyIds[k])) continue;
                     typesMatch = false;
                 }
+                if (!typesMatch) {
+                    /* Same-table-same-source (PR #917 review #2): the build
+                     * side is already micro-op hashed and cannot fall back.
+                     * A native-fold probe batch would look up XXH3 buckets
+                     * with folly hashes — every match in the batch drops
+                     * silently (inner join loses rows, outer join invents
+                     * NULL rows). Fail loudly instead of silently
+                     * switching the probe's hash family. */
+                    OMNI_CHECK(false,
+                        "OmniSubOperator keyHasher: probe batch key types "
+                        "do not match the build-side micro-op-hashed "
+                        "table (same-table-same-source, design doc §7); "
+                        "refusing to fall back to native hashing (that "
+                        "would silently drop every match in this batch)");
+                }
                 if (typesMatch) {
                     for (int32_t pos = probeStart; pos < probeEnd; ++pos) {
                         int32_t idx = pos - probeStart;

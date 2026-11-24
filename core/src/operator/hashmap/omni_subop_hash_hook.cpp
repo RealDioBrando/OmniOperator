@@ -13,6 +13,7 @@
 
 #ifdef OMNI_SUBOP_ENABLED
 
+#include <limits>
 #include <string.h>
 
 #include "kernel/hash_keys_batch.h" /* OmniSubOperator kernel C ABI */
@@ -67,9 +68,12 @@ inline bool KeyColumnsHashImpl(const OmniSubOpKeyColumn* columns, int32_t numKey
                                int32_t numRows, OmniSubOpCombine combine,
                                uint64_t* outHashes)
 {
-    if (UNLIKELY(numRows > INT32_MAX)) {
-        return false;
-    }
+    /* numRows is int32_t, so the old `numRows > INT32_MAX` guard here was
+     * dead code. The caller-facing contract is preserved by OMNI_CHECKing
+     * every SerKeyBatchHash* call site ("covered table has no fallback"):
+     * returning false makes those call sites fail loudly instead of
+     * silently re-hashing with the native fold (which would split the
+     * hash family on that table, design doc §7). */
     OmniSubOpHashKeysArgs args;
     args.num_rows = numRows;
     args.active_rows = nullptr;
@@ -111,6 +115,12 @@ bool SerKeyBatchHash(const omniruntime::vec::DecodedVector* decodedCols,
 {
     /* global qualification — see SerKeySchemaCovered */
     using namespace ::omni_subop::omniruntime_adapter;
+    /* keyTypeIds.size() is size_t; the real truncation risk is here, not
+     * in the (int32_t) numRows guard removed above. PR #917 review #6. */
+    if (UNLIKELY(keyTypeIds.size() >
+                 static_cast<size_t>(std::numeric_limits<int32_t>::max()))) {
+        return false;
+    }
     SerKeyScratch scratch;
     OmniSubOpCombine combine = FillSerKeyColumns(decodedCols, keyTypeIds,
                                                  rowBegin, numRows, scratch);
@@ -129,6 +139,12 @@ bool SerKeyBatchHashFromRows(char* const* rows,
 {
     /* global qualification — see SerKeySchemaCovered */
     using namespace ::omni_subop::omniruntime_adapter;
+    /* Same size_t -> int32_t truncation guard as SerKeyBatchHash
+     * (PR #917 review #6). */
+    if (UNLIKELY(keyTypeIds.size() >
+                 static_cast<size_t>(std::numeric_limits<int32_t>::max()))) {
+        return false;
+    }
     SerKeyScratch scratch;
 
     auto isNullAt = [&](int32_t col, int32_t row) -> bool {

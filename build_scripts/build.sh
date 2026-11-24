@@ -101,12 +101,24 @@ OPTIONS+=" -DEXCLUDE_BATCH_FUNCTIONS=ON"
 # OmniSubOperator keyHasher micro-operator (design doc §6.6 Block 3):
 # opt-in via environment — export OMNI_SUBOP_ENABLED=ON and
 # OMNI_SUBOP_ROOT=<OmniSubOperator install prefix> before invoking.
-# Unset = completely native build (identical to upstream behavior).
-if [ -n "${OMNI_SUBOP_ENABLED}" ]; then
+# Unset or any value other than ON = completely native build
+# (identical to upstream behavior).
+if [ "${OMNI_SUBOP_ENABLED}" = "ON" ]; then
     echo "-- ENABLE OmniSubOperator keyHasher (OMNI_SUBOP_ROOT=${OMNI_SUBOP_ROOT:-<unset>})"
-    OPTIONS+=" -DOMNI_SUBOP_ENABLED=ON"
     if [ -n "${OMNI_SUBOP_ROOT}" ]; then
+        # OPTIONS is word-split at the cmake invocation below; embedded
+        # quoting would be dropped, so reject paths with whitespace up
+        # front instead of producing broken cmake arguments.
+        if [ "${OMNI_SUBOP_ROOT#* }" != "${OMNI_SUBOP_ROOT}" ]; then
+            echo "ERROR: OMNI_SUBOP_ROOT contains whitespace: ${OMNI_SUBOP_ROOT}" >&2
+            exit 1
+        fi
+        OPTIONS+=" -DOMNI_SUBOP_ENABLED=ON"
         OPTIONS+=" -DOMNI_SUBOP_ROOT=${OMNI_SUBOP_ROOT}"
+    else
+        # Enabled without a root: CMake's own FATAL_ERROR explains the
+        # missing prefix; do not silently build with an undefined root.
+        OPTIONS+=" -DOMNI_SUBOP_ENABLED=ON"
     fi
 fi
 print_gcc_lib

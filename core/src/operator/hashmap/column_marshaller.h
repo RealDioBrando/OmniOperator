@@ -3159,6 +3159,22 @@ public:
         void EmplaceTableFromRow(vec::MixedVectorBatch *mixedBatch, int32_t rowCount,
                                  std::vector<uint8_t*>& groups, std::vector<uint8_t*>& newGroups)
         {
+#ifdef OMNI_SUBOP_ENABLED
+            /* Same-table-same-source (design doc §7, PR #917 review #1):
+             * this table's columnar batches are hashed with the
+             * micro-operator; the row-segment path below folds native
+             * hashes. Allowing both on one table would give the same
+             * group two different keys (duplicate groups, silently
+             * wrong results). Fail loudly instead — the mixed-row
+             * layout (merged varchar slots) cannot be routed through
+             * the row-form micro-op API yet, so the covered
+             * configuration refuses mixed input. */
+            OMNI_CHECK(!omniSubOpEnabled_,
+                "OmniSubOperator keyHasher: mixed-row input reached a "
+                "serialized table hashed with the micro-operator "
+                "(same-table-same-source violated, design doc §7); "
+                "refusing to insert native-hashed rows");
+#endif
             int32_t groupColNum = static_cast<int32_t>(keyTypeIds.size());
             int32_t numNullBytes = util::NullBits::NumBytes(groupColNum);
 
