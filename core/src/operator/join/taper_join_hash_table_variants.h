@@ -338,6 +338,47 @@ public:
                 }
             }
             {
+            // OmniSubOperator keyHasher: serialized probe path (§6.6 D2-b).
+            // Covered schemas hash the whole partition slice in one micro-op
+            // call over the SAME decoded columns / SAME translation as the
+            // aggregation site, so probe hashes match build hashes by
+            // construction (§7). Defensive: if a probe column's type drifts
+            // from the build key type (implicit-cast joins), fall back to
+            // the native fold rather than risk misread bytes.
+            bool usedSubOpHash = false;
+#ifdef OMNI_SUBOP_ENABLED
+            if (serHandlers_[partitionMask] &&
+                serHandlers_[partitionMask]->IsOmniSubOpEnabled()) {
+                const auto& buildKeyIds =
+                    serHandlers_[partitionMask]->OmniSubOpKeyTypeIds();
+                bool typesMatch =
+                    static_cast<int32_t>(buildKeyIds.size()) == probeHashColCount;
+                for (int32_t k = 0; typesMatch && k < probeHashColCount; ++k) {
+                    if (static_cast<int32_t>(probeHashColumns[k]->GetTypeId()) !=
+                        buildKeyIds[k]) {
+                        typesMatch = false;
+                    }
+                }
+                if (typesMatch) {
+                    for (int32_t pos = probeStart; pos < probeEnd; ++pos) {
+                        int32_t idx = pos - probeStart;
+                        chainHeads[idx] = nullptr;
+                        if (probeNulls[pos]) {
+                            isNulls[idx] = 1;
+                            continue;
+                        }
+                        positions[idx] = pos;
+                    }
+                    OMNI_CHECK(omni_subop::SerKeyBatchHash(
+                                   dv.data(), buildKeyIds, probeStart, numRows,
+                                   reinterpret_cast<uint64_t*>(rowHashes.data())),
+                        "OmniSubOperator keyHasher: serialized probe batch "
+                        "hash failed, covered table has no fallback");
+                    usedSubOpHash = true;
+                }
+            }
+#endif
+            if (!usedSubOpHash) {
             std::vector<SerHashColMeta> colMeta(probeHashColCount);
             mem::SimpleArenaAllocator hashArena;
             for (int32_t k = 0; k < probeHashColCount; ++k) {
@@ -421,6 +462,7 @@ public:
                 }
                 rowHashes[idx] = hash;
                 positions[idx] = pos;
+            }
             }
             }
             if (numRows > 0 && serHandlers_[partitionMask]) {
@@ -753,10 +795,44 @@ void TaperJoinHashTableVariants<KeyType, NeedVisited>::BuildTaperHashTableSerial
     int64_t keys[BLOCK_SIZE];
     char* rows[BLOCK_SIZE];
     bool isNulls[BLOCK_SIZE];
+#ifdef OMNI_SUBOP_ENABLED
+    // OmniSubOperator keyHasher: serialized build path (§6.6 D2-b). When the
+    // key schema is covered, the per-row per-column native fold below is
+    // replaced by one micro-op batch hash per block, gathered from the same
+    // stored rows — build and probe hashes agree by construction (§7).
+    const bool subOpBuildEnabled = serHandler->IsOmniSubOpEnabled();
+    const auto& subOpKeyTypeIds = serHandler->OmniSubOpKeyTypeIds();
+#endif
     RowContainerIterator it;
     int32_t n;
     while ((n = rc->ListRows(&it, BLOCK_SIZE, rows)) > 0) {
         memset(isNulls, false, sizeof(isNulls));
+#ifdef OMNI_SUBOP_ENABLED
+        if (subOpBuildEnabled) {
+            // Null-key rows must stay filtered from the table (join
+            // semantics): flag them exactly like the native fold does.
+            for (int32_t i = 0; i < n; ++i) {
+                for (size_t k = 0; k < buildHashCols_.size(); ++k) {
+                    auto col = rc->ColumnAt(buildHashCols_[k]);
+                    if (RowContainer::IsNullAt(rows[i], col.NullByte(), col.NullMask())) {
+                        isNulls[i] = true;
+                        break;
+                    }
+                }
+            }
+            OMNI_CHECK(omni_subop::SerKeyBatchHashFromRows(
+                           rows, n, rc, buildHashCols_, subOpKeyTypeIds,
+                           [&](int32_t colIdx, int32_t rowIdx) -> std::string_view {
+                               return serHandler->GetVarcharString(
+                                   buildHashCols_[colIdx], rows[rowIdx]);
+                           },
+                           reinterpret_cast<uint64_t*>(keys)),
+                "OmniSubOperator keyHasher: serialized build batch hash "
+                "failed, covered table has no fallback");
+            serHandler->EmplaceBatch(reinterpret_cast<const int64_t*>(keys), rows, n, isNulls);
+            continue;
+        }
+#endif
         for (int32_t i = 0; i < n; ++i) {
             int64_t hash = 0;
             for (size_t k = 0; k < buildHashCols_.size(); ++k) {

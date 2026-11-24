@@ -16,7 +16,8 @@
 #include "operator/hashmap/row_container.h"
 #include "operator/hashmap/taper_hashtable.h"
 #ifdef OMNI_SUBOP_ENABLED
-// OmniSubOperator keyHasher micro-operator glue (design doc §6.6 Block 3).
+// OmniSubOperator keyHasher micro-operator glue (design doc §6.6 Block 3):
+// serialized/multi-column join path entry points + coverage decision.
 #include "operator/hashmap/omni_subop_hash_hook.h"
 #endif
 #include "operator/hashmap/vector_marshaller.h"
@@ -840,6 +841,13 @@ public:
 
     // --- RowContainer ------------------------------------------------------
 
+    // OmniSubOperator keyHasher: coverage flag accessor (build/probe sites
+    // of the serialized join path consult this; §6.4.2 / §7).
+#ifdef OMNI_SUBOP_ENABLED
+    bool IsOmniSubOpEnabled() const { return omniSubOpEnabled_; }
+    const std::vector<int32_t>& OmniSubOpKeyTypeIds() const { return omniSubOpKeyTypeIds_; }
+#endif
+
     void InitRowContainer(const std::vector<int32_t>& keyTypeSizes,
                           const std::vector<bool>& /*isVariableLen*/,
                           const std::vector<int32_t>& typeIds,
@@ -850,6 +858,25 @@ public:
         keyColIndices_ = keyColIndices;
         rows_ = std::make_unique<RowContainer>(keyTypeSizes, numCols_, kPayloadSize, *arena_);
         constStrCache_.assign(numCols_, {nullptr, 0});
+#ifdef OMNI_SUBOP_ENABLED
+        // OmniSubOperator keyHasher: pure schema coverage decision for the
+        // serialized join path (§6.4.2) — fixed-width + VARCHAR-family key
+        // columns are covered, complex types keep the native fold. Constant
+        // for the handler's lifetime (same-table-same-source, §7).
+        {
+            std::vector<int32_t> keyTypeIds;
+            if (keyColIndices.empty()) {
+                keyTypeIds = typeIds;
+            } else {
+                keyTypeIds.reserve(keyColIndices.size());
+                for (int32_t idx : keyColIndices) {
+                    keyTypeIds.push_back(typeIds[idx]);
+                }
+            }
+            omniSubOpEnabled_ = omni_subop::SerKeySchemaCovered(keyTypeIds);
+            omniSubOpKeyTypeIds_ = std::move(keyTypeIds);
+        }
+#endif
     }
 
     void ReserveTable(size_t numRows) {
@@ -1662,6 +1689,12 @@ private:
     mem::SimpleArenaAllocator* arena_ = nullptr;
     std::vector<int32_t> typeIds_;
     std::vector<int32_t> keyColIndices_;
+#ifdef OMNI_SUBOP_ENABLED
+    // OmniSubOperator keyHasher: serialized-path coverage flag + the key
+    // columns' type ids (filled in InitRowContainer, constant afterwards).
+    bool omniSubOpEnabled_ = false;
+    std::vector<int32_t> omniSubOpKeyTypeIds_;
+#endif
     std::unique_ptr<HashTable> table_;
     std::unique_ptr<RowContainer> rows_;
     std::vector<int32_t> workingUpdateIndices_;

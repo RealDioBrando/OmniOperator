@@ -27,6 +27,13 @@
 #include "util/null_bits.h"
 #include "operator/hash_util.h"
 
+#ifdef OMNI_SUBOP_ENABLED
+// OmniSubOperator keyHasher micro-operator glue (design doc §6.6 Block 3):
+// serialized/multi-column path entry points + fatal-error reporting.
+#include "operator/hashmap/omni_subop_hash_hook.h"
+#include "util/omni_exception.h"
+#endif
+
 #ifdef __ARM_FEATURE_SVE
 #include <arm_sve.h>
 #endif
@@ -282,6 +289,15 @@ public:
     std::vector<char*> rowPtrs;
     std::vector<uint8_t*> groups;
 
+#ifdef OMNI_SUBOP_ENABLED
+    // OmniSubOperator keyHasher: serialized/multi-column path coverage flag.
+    // Pure schema decision (design §6.4.2): fixed-width + VARCHAR-family key
+    // columns are covered; complex types keep the native fold. Set once in
+    // InitRowContainer, constant for the handler's lifetime. All batches of
+    // this handler then hash via the micro-op (same-table-same-source, §7).
+    bool omniSubOpEnabled_ = false;
+#endif
+
     // Decoded vectors cache: populated once per batch to eliminate encoding branches in hot path
     std::vector<DecodedVector> decodedCols;
 
@@ -343,6 +359,10 @@ public:
         isVariableLenType = isVariableLen;
         keyTypeIds = typeIds;
         varcharColIndices = varcharCols;
+#ifdef OMNI_SUBOP_ENABLED
+        // Pure schema coverage decision for the serialized path (§6.4.2).
+        omniSubOpEnabled_ = omni_subop::SerKeySchemaCovered(typeIds);
+#endif
         if (varcharCols.size() > 1) {
             varcharSlotColIdx = varcharCols[0];
         }
@@ -458,7 +478,23 @@ public:
         workingUpdateCount = 0;
         workingHashVals.resize(rowsNum);
 
-        // Hash using decoded columns — zero runtime encoding branches
+        // Hash using decoded columns — zero runtime encoding branches.
+        // OmniSubOperator keyHasher (§6.6 D2-b): covered schemas hash the
+        // whole batch through the micro-op in one call; the per-column fold
+        // below stays as the native path for uncovered schemas (complex
+        // types) and macro-OFF builds.
+        bool usedSubOpHash = false;
+#ifdef OMNI_SUBOP_ENABLED
+        if (omniSubOpEnabled_) {
+            OMNI_CHECK(omni_subop::SerKeyBatchHash(
+                           decodedCols.data(), keyTypeIds, 0, rowsNum,
+                           reinterpret_cast<uint64_t*>(workingHashVals.data())),
+                "OmniSubOperator keyHasher: serialized-path batch hash failed, "
+                "covered table has no fallback");
+            usedSubOpHash = true;
+        }
+#endif
+        if (!usedSubOpHash) {
         for (int32_t i = 0; i < groupColNum; ++i) {
             auto type = decodedCols[i].GetTypeId();
             if (type == type::OMNI_ARRAY) {
@@ -493,6 +529,7 @@ public:
                 }
                 #undef HASH_DECODE_DISPATCH
             }
+        }
         }
 
         table->EmplaceBatch(

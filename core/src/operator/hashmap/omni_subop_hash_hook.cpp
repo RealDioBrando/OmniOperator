@@ -13,8 +13,18 @@
 
 #ifdef OMNI_SUBOP_ENABLED
 
+#include <string.h>
+
 #include "hash_keys_batch.h" /* OmniSubOperator kernel C ABI */
 #include "util/compiler_util.h"
+
+/* omniruntime adapter: DecodedVector/RowContainer -> C ABI translation.
+ * Installed by the OmniSubOperator build (include/adapters/omniruntime). */
+#include "adapters/omniruntime/HashKeysBatch.h"
+
+#include "operator/hashmap/row_container.h"
+#include "type/data_type.h"
+#include "vector/decoded_vector.h"
 
 namespace omniruntime {
 namespace op {
@@ -52,6 +62,27 @@ inline bool FixedKeyBatchHashImpl(const T* keys, uint32_t numRows, uint64_t* out
     return omni_subop_hash_keys_batch(&args, &result) == OMNI_SUBOP_OK;
 }
 
+/* Shared body: prepared KeyColumn[] -> kernel call. */
+inline bool KeyColumnsHashImpl(const OmniSubOpKeyColumn* columns, int32_t numKeys,
+                               int32_t numRows, OmniSubOpCombine combine,
+                               uint64_t* outHashes)
+{
+    if (UNLIKELY(numRows > INT32_MAX)) {
+        return false;
+    }
+    OmniSubOpHashKeysArgs args;
+    args.num_rows = numRows;
+    args.active_rows = nullptr;
+    args.keys = columns;
+    args.num_keys = numKeys;
+    args.algo = OMNI_SUBOP_HASH_XXH3;
+    args.combine = combine;
+    args.hashes = outHashes;
+
+    OmniSubOpHashKeysResult result = {};
+    return omni_subop_hash_keys_batch(&args, &result) == OMNI_SUBOP_OK;
+}
+
 } /* anonymous namespace */
 
 bool FixedKeyBatchHash32(const int32_t* keys, uint32_t numRows, uint64_t* outHashes)
@@ -62,6 +93,59 @@ bool FixedKeyBatchHash32(const int32_t* keys, uint32_t numRows, uint64_t* outHas
 bool FixedKeyBatchHash64(const int64_t* keys, uint32_t numRows, uint64_t* outHashes)
 {
     return FixedKeyBatchHashImpl(keys, numRows, outHashes);
+}
+
+bool SerKeySchemaCovered(const std::vector<int32_t>& keyTypeIds)
+{
+    /* global qualification: the adapter's namespace is top-level
+     * omni_subop::omniruntime_adapter, which the enclosing
+     * omniruntime::op::omni_subop would otherwise shadow */
+    return ::omni_subop::omniruntime_adapter::IsCoveredSerKeySchema(keyTypeIds);
+}
+
+bool SerKeyBatchHash(const omniruntime::vec::DecodedVector* decodedCols,
+                     const std::vector<int32_t>& keyTypeIds,
+                     int32_t rowBegin,
+                     int32_t numRows,
+                     uint64_t* outHashes)
+{
+    /* global qualification — see SerKeySchemaCovered */
+    using namespace ::omni_subop::omniruntime_adapter;
+    SerKeyScratch scratch;
+    OmniSubOpCombine combine = FillSerKeyColumns(decodedCols, keyTypeIds,
+                                                 rowBegin, numRows, scratch);
+    return KeyColumnsHashImpl(scratch.columns.data(),
+                              static_cast<int32_t>(keyTypeIds.size()),
+                              numRows, combine, outHashes);
+}
+
+bool SerKeyBatchHashFromRows(char* const* rows,
+                             int32_t numRows,
+                             const omniruntime::op::RowContainer* rowContainer,
+                             const std::vector<int32_t>& keyColIndices,
+                             const std::vector<int32_t>& keyTypeIds,
+                             const std::function<std::string_view(int32_t, int32_t)>& varcharAt,
+                             uint64_t* outHashes)
+{
+    /* global qualification — see SerKeySchemaCovered */
+    using namespace ::omni_subop::omniruntime_adapter;
+    SerKeyScratch scratch;
+
+    auto isNullAt = [&](int32_t col, int32_t row) -> bool {
+        auto column = rowContainer->ColumnAt(keyColIndices[col]);
+        return RowContainer::IsNullAt(rows[row], column.NullByte(), column.NullMask());
+    };
+    auto fixedValueAt = [&](int32_t col, int32_t row, void* dst) -> void {
+        auto column = rowContainer->ColumnAt(keyColIndices[col]);
+        memcpy(dst, rows[row] + column.Offset(),
+               static_cast<size_t>(FixedElementSize(keyTypeIds[col])));
+    };
+
+    OmniSubOpCombine combine = FillSerKeyColumnsFromRows(
+        numRows, keyTypeIds, scratch, isNullAt, fixedValueAt, varcharAt);
+    return KeyColumnsHashImpl(scratch.columns.data(),
+                              static_cast<int32_t>(keyTypeIds.size()),
+                              numRows, combine, outHashes);
 }
 
 } /* namespace omni_subop */

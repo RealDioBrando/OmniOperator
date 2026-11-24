@@ -30,6 +30,19 @@
 
 #include <stdint.h>
 
+#include <functional>
+#include <string_view>
+#include <vector>
+
+namespace omniruntime {
+namespace vec {
+class DecodedVector;
+}
+namespace op {
+class RowContainer;
+}
+}
+
 namespace omniruntime {
 namespace op {
 namespace omni_subop {
@@ -45,6 +58,45 @@ namespace omni_subop {
  */
 bool FixedKeyBatchHash32(const int32_t* keys, uint32_t numRows, uint64_t* outHashes);
 bool FixedKeyBatchHash64(const int64_t* keys, uint32_t numRows, uint64_t* outHashes);
+
+/*
+ * Pure schema coverage decision for the serialized/multi-column path
+ * (design §6.4.2): fixed-width + VARCHAR-family key columns are covered;
+ * complex types (ARRAY/MAP/ROW) keep the native fold. Table-level constant.
+ */
+bool SerKeySchemaCovered(const std::vector<int32_t>& keyTypeIds);
+
+/*
+ * Serialized/multi-column path (design §6.4.2 D2-b, App-C #4): batch hash
+ * over decoded key columns, rows [rowBegin, rowBegin + numRows). Shared by
+ * the aggregation columnar site (TaperColumnSerializeHandler::
+ * EmplaceTableWithDecode, rowBegin = 0) and the join probe site
+ * (partition slice, rowBegin = probeStart) — both translate the SAME
+ * decoded columns through the SAME adapter, so their hashes are identical
+ * by construction. The caller has already decided coverage; failure is
+ * FATAL (§7).
+ */
+bool SerKeyBatchHash(const omniruntime::vec::DecodedVector* decodedCols,
+                     const std::vector<int32_t>& keyTypeIds,
+                     int32_t rowBegin,
+                     int32_t numRows,
+                     uint64_t* outHashes);
+
+/*
+ * Serialized/multi-column path, build side: batch hash over key columns
+ * gathered from stored build rows (RowContainer). Produces the same math
+ * as SerKeyBatchHash for the same tuple, so build and probe agree.
+ * varcharAt resolves a VARCHAR-family key column's stored string
+ * (colIdx indexes keyTypeIds; rowIdx indexes rows).
+ * Failure is FATAL (§7).
+ */
+bool SerKeyBatchHashFromRows(char* const* rows,
+                             int32_t numRows,
+                             const omniruntime::op::RowContainer* rowContainer,
+                             const std::vector<int32_t>& keyColIndices,
+                             const std::vector<int32_t>& keyTypeIds,
+                             const std::function<std::string_view(int32_t, int32_t)>& varcharAt,
+                             uint64_t* outHashes);
 
 } /* namespace omni_subop */
 } /* namespace op */
