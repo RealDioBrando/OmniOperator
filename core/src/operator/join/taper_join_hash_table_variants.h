@@ -351,13 +351,30 @@ public:
                 serHandlers_[partitionMask]->IsOmniSubOpEnabled()) {
                 const auto& buildKeyIds =
                     serHandlers_[partitionMask]->OmniSubOpKeyTypeIds();
+                /* Value-compatibility, not exact type equality: the native
+                 * fold hashes VARCHAR/CHAR/VARBINARY by string bytes, so a
+                 * probe column may legitimately carry a different member of
+                 * the byte-string family than the build key (join-output
+                 * columns are re-typed CHAR while the stored key is
+                 * VARCHAR). A probe-side-only fallback would split
+                 * build(micro-op) vs probe(native) hashes and drop every
+                 * match, so accept the whole byte-string family here —
+                 * FillSerKeyColumns reads by layout and serializes the same
+                 * bytes either way. Fixed-width types keep strict equality:
+                 * differing widths genuinely misread bytes. */
+                auto isByteStringType = [](int32_t t) {
+                    return t == type::OMNI_VARCHAR ||
+                           t == type::OMNI_CHAR || t == type::OMNI_VARBINARY;
+                };
                 bool typesMatch =
                     static_cast<int32_t>(buildKeyIds.size()) == probeHashColCount;
                 for (int32_t k = 0; typesMatch && k < probeHashColCount; ++k) {
-                    if (static_cast<int32_t>(probeHashColumns[k]->GetTypeId()) !=
-                        buildKeyIds[k]) {
-                        typesMatch = false;
-                    }
+                    int32_t probeType =
+                        static_cast<int32_t>(probeHashColumns[k]->GetTypeId());
+                    if (probeType == buildKeyIds[k]) continue;
+                    if (isByteStringType(probeType) &&
+                        isByteStringType(buildKeyIds[k])) continue;
+                    typesMatch = false;
                 }
                 if (typesMatch) {
                     for (int32_t pos = probeStart; pos < probeEnd; ++pos) {
