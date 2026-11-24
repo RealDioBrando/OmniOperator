@@ -118,6 +118,21 @@ cmake --build $CWD/build --clean-first $TARGETS -j $(test -z "${OMNI_COMPILER_TH
 # install requires root privilege
 cmake --install $CWD/build
 
+# OmniSubOperator keyHasher: ship the micro-operator library next to the
+# native libs. The macro-ON operator library has a DT_NEEDED on
+# libomni_subop.so and Spark resolves native libs via
+# LD_LIBRARY_PATH=$OMNI_HOME/lib, so it must live in OMNI_HOME/lib.
+# (env_check's cleanups only touch libboostkit*.so, this file survives.)
+if [ -n "${OMNI_SUBOP_ENABLED}" ]; then
+    if [ -f "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so" ]; then
+        \cp -f "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so" "${OMNI_HOME}/lib/"
+        echo "-- Deployed libomni_subop.so to ${OMNI_HOME}/lib/"
+    else
+        echo "ERROR: OMNI_SUBOP_ROOT/lib/libomni_subop.so not found — build and install OmniSubOperator first" >&2
+        exit 1
+    fi
+fi
+
 OMNI_BUILD_INFO="$OMNI_HOME/lib/omni-build-info.properties"
 {
   printf 'omni_branch=%s\n' "$(git -C "$SOURCE_DIR" rev-parse --abbrev-ref HEAD)"
