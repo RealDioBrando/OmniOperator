@@ -15,7 +15,7 @@
 
 #include <string.h>
 
-#include "hash_keys_batch.h" /* OmniSubOperator kernel C ABI */
+#include "kernel/hash_keys_batch.h" /* OmniSubOperator kernel C ABI */
 #include "util/compiler_util.h"
 
 /* omniruntime adapter: DecodedVector/RowContainer -> C ABI translation.
