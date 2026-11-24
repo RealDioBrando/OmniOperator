@@ -97,6 +97,18 @@ else
 fi
 echo "-- Exclude Batch Functions"
 OPTIONS+=" -DEXCLUDE_BATCH_FUNCTIONS=ON"
+
+# OmniSubOperator keyHasher micro-operator (design doc §6.6 Block 3):
+# opt-in via environment — export OMNI_SUBOP_ENABLED=ON and
+# OMNI_SUBOP_ROOT=<OmniSubOperator install prefix> before invoking.
+# Unset = completely native build (identical to upstream behavior).
+if [ -n "${OMNI_SUBOP_ENABLED}" ]; then
+    echo "-- ENABLE OmniSubOperator keyHasher (OMNI_SUBOP_ROOT=${OMNI_SUBOP_ROOT:-<unset>})"
+    OPTIONS+=" -DOMNI_SUBOP_ENABLED=ON"
+    if [ -n "${OMNI_SUBOP_ROOT}" ]; then
+        OPTIONS+=" -DOMNI_SUBOP_ROOT=${OMNI_SUBOP_ROOT}"
+    fi
+fi
 print_gcc_lib
 
 # need to delete the CMakeCache.txt to refresh the options
