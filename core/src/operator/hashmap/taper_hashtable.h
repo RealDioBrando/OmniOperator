@@ -16,6 +16,12 @@
 #include "util/bit_util.h"
 #include "util/compiler_util.h"
 
+#ifdef OMNI_SUBOP_ENABLED
+// OmniSubOperator keyHasher micro-operator seam: fatal error reporting
+// for covered tables (design doc §7: no per-batch fallback).
+#include "util/omni_exception.h"
+#endif
+
 // #define TAPER_HASH_STAT
 // #define HWP_PREFETCH
 // #define DISABLE_PREFETCH
@@ -205,8 +211,37 @@ class TaperHashTableBase : public TaperContainer {
     Init(0);
   }
 
+#ifdef OMNI_SUBOP_ENABLED
+  // OmniSubOperator keyHasher micro-operator seam (design doc §6.6 Block 3,
+  // §7 same-table-same-source invariant).
+  // Injected ONCE at table setup when the operator's schema is covered by
+  // the micro-op. Afterwards every hash value this table ever computes —
+  // batch emplace/probe (ResetOperateContext), expansion rehash
+  // (ResetRehashContext) and single-key operate (Operate) — comes from fn,
+  // never mixed with the native calculator. Never unset while in use.
+  // Failure inside fn is FATAL: covered tables have no per-batch fallback
+  // (native math differs, recomputing would corrupt the table).
+  using OmniSubOpBatchHashFn = bool (*)(const Key*, uint32_t, uint64_t*);
+
+  void SetOmniSubOpBatchHash(OmniSubOpBatchHashFn fn) {
+    omniSubOpBatchHash_ = fn;
+  }
+
+  bool HasOmniSubOpBatchHash() const { return omniSubOpBatchHash_ != nullptr; }
+#endif
+
   ALWAYS_INLINE
   size_t Hash(const Key& x) const {
+#ifdef OMNI_SUBOP_ENABLED
+    if (UNLIKELY(omniSubOpBatchHash_ != nullptr)) {
+      // n=1 call: same packing + XXH3 math as the batch path by construction.
+      uint64_t h = 0;
+      OMNI_CHECK(omniSubOpBatchHash_(&x, 1, &h),
+          "OmniSubOperator keyHasher: external hash failed, covered table "
+          "has no fallback");
+      return h;
+    }
+#endif
     if constexpr (KeyScattered) {
       return x;
     } else {
@@ -382,6 +417,9 @@ class TaperHashTableBase : public TaperContainer {
   mem::SimpleArenaAllocator &pool;
   mem::Allocator* systemAlloc_ = nullptr;
   GroupbyHashCalculator<Key> hashCalculator {};
+#ifdef OMNI_SUBOP_ENABLED
+  OmniSubOpBatchHashFn omniSubOpBatchHash_ = nullptr;
+#endif
 
   ChunkPtr chunks_ = nullptr;
   BatchContext operateContext_;
@@ -807,6 +845,21 @@ class TaperHashTableBase : public TaperContainer {
 
   void ResetOperateContext(const Key* keys, uint32_t numRows) {
     operateContext_.Resize(numRows);
+#ifdef OMNI_SUBOP_ENABLED
+    if (omniSubOpBatchHash_ != nullptr) {
+      // OmniSubOperator keyHasher: batch pre-compute all row hashes in one
+      // micro-op call before the emplace/probe loop (design doc §6.6).
+      // Null rows may carry placeholder keys; their hashes are computed
+      // but discarded by the caller's null filter.
+      OMNI_CHECK(omniSubOpBatchHash_(keys, numRows, operateContext_.hashVals.data()),
+          "OmniSubOperator keyHasher: external batch hash failed, covered "
+          "table has no fallback");
+      for (uint32_t i = 0; i < numRows; i++) {
+        operateContext_.chunkPositions[i] = GetChunkPos(operateContext_.hashVals[i]);
+      }
+      return;
+    }
+#endif
     for (uint32_t i = 0; i < numRows; i++) {
       auto val = Hash(KeyAt(keys, i));
       operateContext_.hashVals[i] = val;

@@ -50,9 +50,29 @@ find_package(fmt REQUIRED)
 option(SVEHT "Enable SVE32 vectorized join hash tables" ON)
 option(OMNI_SVEHT32_HASH_AGG "Enable SVE32 vectorized hash table-based hash aggregation" ON)
 option(SVEHTMISSES "Enable SVE hash aggregation miss optimization" ON)
+option(OMNI_SUBOP_ENABLED "Enable OmniSubOperator micro-operators" OFF)
 message(STATUS "Option Enable SVEHT: ${SVEHT}")
 message(STATUS "Option Enable OMNI_SVEHT32_HASH_AGG: ${OMNI_SVEHT32_HASH_AGG}")
 message(STATUS "Option Enable SVEHTMISSES: ${SVEHTMISSES}")
+message(STATUS "Option Enable OMNI_SUBOP: ${OMNI_SUBOP_ENABLED}")
+
+if (OMNI_SUBOP_ENABLED)
+    add_definitions(-DOMNI_SUBOP_ENABLED)
+    # OmniSubOperator keyHasher micro-operator (design doc §6.6, Block 3):
+    # consumed as a prebuilt install — build & install the OmniSubOperator
+    # repo first (./build.sh: cmake && make && ctest && install).
+    set(OMNI_SUBOP_ROOT "" CACHE PATH "OmniSubOperator install prefix (lib/libomni_subop.so + include/)")
+    if (NOT OMNI_SUBOP_ROOT)
+        message(FATAL_ERROR "OMNI_SUBOP_ENABLED=ON requires OMNI_SUBOP_ROOT=<OmniSubOperator install prefix>")
+    endif ()
+    if (NOT EXISTS "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so")
+        message(FATAL_ERROR "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so not found — build and install OmniSubOperator first (./build.sh)")
+    endif ()
+    add_library(omni_subop SHARED IMPORTED GLOBAL)
+    set_target_properties(omni_subop PROPERTIES
+        IMPORTED_LOCATION "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so"
+        INTERFACE_INCLUDE_DIRECTORIES "${OMNI_SUBOP_ROOT}/include")
+endif ()
 
 set(IS_COVERAGE_BUILD FALSE)
 if (DEFINED COVERAGE AND COVERAGE STREQUAL "ON")

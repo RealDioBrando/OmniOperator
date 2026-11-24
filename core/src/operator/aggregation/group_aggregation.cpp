@@ -18,6 +18,11 @@
 #include "vector/mixed_vector.h"
 #include "util/null_bits.h"
 
+#ifdef OMNI_SUBOP_ENABLED
+// OmniSubOperator keyHasher micro-operator glue (design doc §6.6 Block 3).
+#include "operator/hashmap/omni_subop_hash_hook.h"
+#endif
+
 #if defined(DEBUG_OPERATOR) && defined(TRACE)
 #include <sstream>
 #endif
@@ -476,6 +481,15 @@ OmniStatus HashAggregationOperator::Init()
         }
     } else if (groupByColumnsHandleType == HandleType::fixedInt32) {
         fixedInt32 = std::make_unique<TaperGroupbySingleFixHandler<int32_t>>(*executionContext->GetArena(), totalAggStatesSize);
+#ifdef OMNI_SUBOP_ENABLED
+        // OmniSubOperator keyHasher: a single int32 group key is covered by
+        // the micro-op (pure schema decision, design doc §6.4.2). Inject the
+        // external batch-hash provider once at table setup; the table then
+        // hashes via XXH3 for its whole lifetime (same-table-same-source
+        // invariant, design §7). The enablement RULE is calibrated by
+        // benchmarks and stays separate from this mechanism (§6.4.2).
+        fixedInt32->table->SetOmniSubOpBatchHash(&omni_subop::FixedKeyBatchHash32);
+#endif
 #ifdef OMNI_SVEHT32_HASH_AGG
     } else if (groupByColumnsHandleType == HandleType::fixedInt32SveAos) {
         fixedInt32SveAos = std::make_unique<hashmap::SveAggAosHashTable32>();
@@ -487,6 +501,11 @@ OmniStatus HashAggregationOperator::Init()
 #endif
     } else if (groupByColumnsHandleType == HandleType::fixedInt64) {
         fixedInt64 = std::make_unique<TaperGroupbySingleFixHandler<int64_t>>(*executionContext->GetArena(), totalAggStatesSize);
+#ifdef OMNI_SUBOP_ENABLED
+        // OmniSubOperator keyHasher: single int64 group key — same schema
+        // coverage decision and lifetime binding as fixedInt32 above.
+        fixedInt64->table->SetOmniSubOpBatchHash(&omni_subop::FixedKeyBatchHash64);
+#endif
     } else if (groupByColumnsHandleType == HandleType::fixedInt16) {
         fixedInt16 = std::make_unique<TaperGroupbySingleFixHandler<int16_t>>(*executionContext->GetArena(), totalAggStatesSize);
     } else if (groupByColumnsHandleType == HandleType::packedInt32 || groupByColumnsHandleType == HandleType::packedInt64 ||
@@ -961,6 +980,11 @@ int32_t HashAggregationOperator::AddInput(VectorBatch *vecBatch)
         serialize->DecodeGroupByColumns(groupVectors, groupColNum, rowCount);
         Emplace(serialize, vecBatch, groupVectors, groupColNum);
     } else if (groupByColumnsHandleType == HandleType::fixedInt32) {
+        // OmniSubOperator keyHasher (OMNI_SUBOP_ENABLED): covered single-key
+        // tables had the external batch-hash provider injected at Init; the
+        // native Emplace path below then hashes via the micro-op inside the
+        // taper table (ResetOperateContext batch fast path). Not-covered
+        // tables reach here unmodified — native hash throughout.
         Emplace(fixedInt32, vecBatch, groupVectors, groupColNum);
     } else if (groupByColumnsHandleType == HandleType::fixedInt64) {
         Emplace(fixedInt64, vecBatch, groupVectors, groupColNum);

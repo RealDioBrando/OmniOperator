@@ -58,6 +58,16 @@ add_library(${OP_TARGET} SHARED
     $<TARGET_OBJECTS:plannode_obj>
 )
 
+# OmniSubOperator keyHasher micro-operator integration (design doc §6.6):
+# omni_subop_hash_hook.cpp (globbed into op_hashlimit_obj) is the only TU
+# that includes the OmniSubOperator C ABI headers, so only that object
+# library needs the usage requirements (include dir); the umbrella target
+# records the libomni_subop.so link.
+if (OMNI_SUBOP_ENABLED)
+    target_link_libraries(op_hashlimit_obj PRIVATE omni_subop)
+    target_link_libraries(${OP_TARGET} PRIVATE omni_subop)
+endif ()
+
 # Spark sum(bigint) HashAgg SVE kernel: Linux aarch64 only, compile with +sve.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64.*|AARCH64.*|arm64.*)")

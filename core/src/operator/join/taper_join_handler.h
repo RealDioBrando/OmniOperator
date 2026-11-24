@@ -8,12 +8,17 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "memory/simple_arena_allocator.h"
 #include "operator/hashmap/row_container.h"
 #include "operator/hashmap/taper_hashtable.h"
+#ifdef OMNI_SUBOP_ENABLED
+// OmniSubOperator keyHasher micro-operator glue (design doc §6.6 Block 3).
+#include "operator/hashmap/omni_subop_hash_hook.h"
+#endif
 #include "operator/hashmap/vector_marshaller.h"
 #ifdef __ARM_FEATURE_SVE
 #include <arm_sve.h>
@@ -340,7 +345,24 @@ public:
     TaperJoinFixedHandler() = default;
     TaperJoinFixedHandler(mem::SimpleArenaAllocator& pool, uint8_t /*initDegree*/)
         : arena_(&pool),
-          table_(std::make_unique<HashTable>(pool, sizeof(KeyType), ROW_PTR_SIZE)) {}
+          table_(std::make_unique<HashTable>(pool, sizeof(KeyType), ROW_PTR_SIZE)) {
+#ifdef OMNI_SUBOP_ENABLED
+        // OmniSubOperator keyHasher (design §6.6 Block 3, join side): int32/
+        // int64 fixed-width join keys — including multi-column bit-packed
+        // keys <= 64 bits, which reach this handler as one fixed value — are
+        // covered by the micro-op. Inject the external batch-hash provider
+        // once at table setup; build (EmplaceBatch), probe (ProbeBatch) and
+        // rehash then all hash via XXH3 for this table's whole lifetime
+        // (same-table-same-source invariant, §7). int8/int16 single keys and
+        // serialized (isSer_) tables stay native; the enablement rule is
+        // calibrated separately (§6.4.2).
+        if constexpr (std::is_same_v<KeyType, int32_t>) {
+            table_->SetOmniSubOpBatchHash(&omni_subop::FixedKeyBatchHash32);
+        } else if constexpr (std::is_same_v<KeyType, int64_t>) {
+            table_->SetOmniSubOpBatchHash(&omni_subop::FixedKeyBatchHash64);
+        }
+#endif
+    }
     ~TaperJoinFixedHandler() = default;
 
     void InitRowContainer(const std::vector<int32_t>& keyTypeSizes,
