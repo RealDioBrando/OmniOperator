@@ -97,6 +97,19 @@ else
 fi
 echo "-- Exclude Batch Functions"
 OPTIONS+=" -DEXCLUDE_BATCH_FUNCTIONS=ON"
+OPTIONS+=" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+if [ -n "${OMNI_SUBOP_ENABLED:-}" ]; then
+  OPTIONS+=" -DOMNI_SUBOP_ENABLED=${OMNI_SUBOP_ENABLED}"
+fi
+if [ -n "${OMNI_BUILD_MD5_SUBOP_SMOKE:-}" ]; then
+  OPTIONS+=" -DOMNI_BUILD_MD5_SUBOP_SMOKE=${OMNI_BUILD_MD5_SUBOP_SMOKE}"
+fi
+if [ -n "${CMAKE_PREFIX_PATH:-}" ]; then
+  OPTIONS+=" -DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+fi
+if [ -n "${OMNI_SUBOP_CMAKE_DIR:-}" ]; then
+  OPTIONS+=" -Domni_suboperator_DIR=${OMNI_SUBOP_CMAKE_DIR}"
+fi
 print_gcc_lib
 
 # need to delete the CMakeCache.txt to refresh the options

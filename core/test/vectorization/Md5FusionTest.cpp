@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <stack>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,12 +18,15 @@
 #include "type/string_Impl.h"
 #include "util/config/QueryConfig.h"
 #include "vector/vector_helper.h"
+#include "vector/unsafe_string_container.h"
+#include "vector/unsafe_vector.h"
 #include "vectorization/ExprEval.h"
 #include "vectorization/VectorFunction.h"
 #include "vectorization/functions/FusedMd5ConcatWsFunction.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "adapters/omniruntime/Md5.h"
+#include "adapters/omniruntime/Md5ConcatWs.h"
 #include "vectorization/functions/Md5ConcatWsFusion.h"
-#include "vectorization/functions/StreamingMd5Context.h"
-#ifdef OMNI_HAVE_ISAL_CRYPTO_MD5
 #include "vectorization/functions/Md5VectorFunction.h"
 #endif
 #include "vectorization/registration/Register.h"
@@ -83,13 +87,48 @@ private:
     int32_t &applyCount_;
 };
 
-#ifdef OMNI_HAVE_ISAL_CRYPTO_MD5
 std::string ScalarMd5(const std::string &value)
 {
     codegen::function::Md5Function scalar(value.data(), value.size());
-    char digest[StreamingMd5Context::HEX_DIGEST_SIZE];
+    char digest[32];
     scalar.FinishHex(digest);
     return std::string(digest, sizeof(digest));
+}
+
+#ifdef OMNI_SUBOP_ENABLED
+TEST(Md5FusionTest, SubOpOrdinaryCommitsDenseOffsetsWithoutFallback)
+{
+    std::unique_ptr<BaseVector> input(CreateStringInput({"abc", "ignored", ""}, {false, true, false}));
+    std::unique_ptr<BaseVector> output(VectorHelper::CreateStringVector(4));
+    auto *typed = static_cast<VarcharVector *>(output.get());
+    ASSERT_EQ(omni::subop::omniruntime::Md5(input.get(), 3, typed), OMNI_SUBOP_OK);
+    auto container = unsafe::UnsafeStringVector::GetContainer(typed);
+    const auto *offsets = unsafe::UnsafeStringContainer::GetOffsets(container.get());
+    EXPECT_EQ(offsets[0], 0);
+    EXPECT_EQ(offsets[1], 32);
+    EXPECT_EQ(offsets[2], 32);
+    EXPECT_EQ(offsets[3], 64);
+    EXPECT_EQ(std::string(typed->GetValue(0)), ScalarMd5("abc"));
+    EXPECT_TRUE(typed->IsNull(1));
+    EXPECT_EQ(std::string(typed->GetValue(2)), ScalarMd5(""));
+    typed->SetValue(3, "tail");
+    EXPECT_EQ(std::string(typed->GetValue(0)), ScalarMd5("abc"));
+    EXPECT_EQ(std::string(typed->GetValue(2)), ScalarMd5(""));
+    EXPECT_EQ(std::string(typed->GetValue(3)), "tail");
+}
+
+TEST(Md5FusionTest, SubOpFusedReturnsOkWithoutWrapperFallback)
+{
+    std::unique_ptr<BaseVector> separator(CreateStringInput({",", ",", ","}, {false, true, false}));
+    std::unique_ptr<BaseVector> left(CreateStringInput({"a", "a", ""}));
+    std::unique_ptr<BaseVector> right(CreateStringInput({"b", "b", ""}));
+    std::unique_ptr<BaseVector> output(VectorHelper::CreateStringVector(3));
+    auto *typed = static_cast<VarcharVector *>(output.get());
+    ASSERT_EQ(omni::subop::omniruntime::Md5ConcatWs(
+        {separator.get(), left.get(), right.get()}, 3, typed), OMNI_SUBOP_OK);
+    EXPECT_EQ(std::string(typed->GetValue(0)), ScalarMd5("a,b"));
+    EXPECT_TRUE(typed->IsNull(1));
+    EXPECT_EQ(std::string(typed->GetValue(2)), ScalarMd5(","));
 }
 
 void ExpectVectorMd5(const std::vector<std::string> &values, const std::vector<bool> &nulls)
@@ -124,23 +163,10 @@ void ExpectVectorMd5(const std::vector<std::string> &values, const std::vector<b
 
 } // namespace
 
-TEST(Md5FusionTest, StreamingContextUsesCommonHexEncoding)
+TEST(Md5FusionTest, ScalarGoldenUsesCommonHexEncoding)
 {
-    StreamingMd5Context context;
-    context.Update("a", 1);
-    context.Update("b", 1);
-    context.Update("c", 1);
-    uint8_t binaryDigest[StreamingMd5Context::BINARY_DIGEST_SIZE];
-    context.Finish(binaryDigest);
-
-    char hexDigest[StreamingMd5Context::HEX_DIGEST_SIZE];
-    StreamingMd5Context::DigestToHex(binaryDigest, hexDigest);
-    EXPECT_EQ(std::string(hexDigest, sizeof(hexDigest)), "900150983cd24fb0d6963f7d28e17f72");
-
-    context.Reset();
-    context.Update("", 0);
-    context.FinishHex(hexDigest);
-    EXPECT_EQ(std::string(hexDigest, sizeof(hexDigest)), "d41d8cd98f00b204e9800998ecf8427e");
+    EXPECT_EQ(ScalarMd5("abc"), "900150983cd24fb0d6963f7d28e17f72");
+    EXPECT_EQ(ScalarMd5(""), "d41d8cd98f00b204e9800998ecf8427e");
 }
 
 TEST(Md5FusionTest, FusedFunctionPreservesConcatWsNullAndEmptySemantics)
@@ -183,6 +209,32 @@ TEST(Md5FusionTest, FusedFunctionHashesEmptyStringWhenOnlySeparatorIsPresent)
     delete result;
 }
 
+TEST(Md5FusionTest, ContainerCursorSurvivesSubsequentWritesAndReuse)
+{
+    auto *vector = VectorHelper::CreateStringVector(2);
+    auto *output = dynamic_cast<VarcharVector *>(vector);
+    ASSERT_NE(output, nullptr);
+    auto container = unsafe::UnsafeStringVector::GetContainer(output);
+    ASSERT_NE(container, nullptr);
+
+    output->SetValue(0, "first");
+    output->SetNotNull(0);
+    container->SetLastOffsetPosition(0);
+    output->SetValue(1, "second");
+    output->SetNotNull(1);
+    EXPECT_EQ(std::string(output->GetValue(0)), "first");
+    EXPECT_EQ(std::string(output->GetValue(1)), "second");
+
+    output->ResetForReuse();
+    output->SetValue(0, "third");
+    output->SetNotNull(0);
+    output->SetNull(1);
+    EXPECT_EQ(std::string(output->GetValue(0)), "third");
+    EXPECT_TRUE(output->IsNull(1));
+    delete vector;
+}
+
+#ifdef OMNI_SUBOP_ENABLED
 TEST(Md5FusionTest, MatcherRejectsConcatWsWithoutVarbinaryCast)
 {
     auto varcharType = std::make_shared<DataType>(OMNI_VARCHAR);
@@ -255,8 +307,9 @@ TEST(Md5FusionTest, ExprEvalBypassesConcatWsMaterialization)
     delete input;
     delete md5;
 }
+#endif
 
-#ifdef OMNI_HAVE_ISAL_CRYPTO_MD5
+#ifdef OMNI_SUBOP_ENABLED
 TEST(Md5FusionTest, ScalarBucketFallbackCommitsRowsInInputOrder)
 {
     const std::vector<std::string> values {

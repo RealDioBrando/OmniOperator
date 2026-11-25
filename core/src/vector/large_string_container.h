@@ -36,6 +36,13 @@ public:
 
     void FillSlots(int index);
 
+    // Batch sinks write offsets directly and need the cursor maintained for
+    // subsequent SetValue/SetNull calls without rewriting the last row.
+    ALWAYS_INLINE void SetLastOffsetPosition(int32_t index)
+    {
+        lastOffsetPosition = index;
+    }
+
     size_t GetCapacityInBytes();
 
     int64_t GetContainerCapacity();

@@ -339,8 +339,14 @@ extern "C" DLLEXPORT void InSubqueryExprString(const uint8_t **subqueryValues, c
         bool matched = false;
         for (int32_t j = 0; j < subqueryRowCount; ++j) {
             if (!subqueryNulls[j]) {
-                if (StrCompare(reinterpret_cast<char *>(probeValue[i]), probeLength[i],
-                    reinterpret_cast<char *>(subqueryValues[j]), subqueryLengths[j]) == 0) {
+                if (StrCompare(
+                        const_cast<char *>(
+                            reinterpret_cast<const char *>(probeValue[i])),
+                        probeLength[i],
+                        const_cast<char *>(
+                            reinterpret_cast<const char *>(
+                                subqueryValues[j])),
+                        subqueryLengths[j]) == 0) {
                     finalResult[i] = true;
                     matched = true;
                     break;

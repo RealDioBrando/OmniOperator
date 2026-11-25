@@ -1,6 +1,6 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
- * Description: Vectorized MD5 function with optional ISA-L Crypto backend
+ * Description: MD5 vector wrapper backed by OmniSubOperator
  */
 
 #pragma once

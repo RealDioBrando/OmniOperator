@@ -8,7 +8,9 @@
 #include "codegen/expr_evaluator.h"
 #include "type/data_type.h"
 #include "vectorization/functions/TryArithmetic.h"
+#if defined(OMNI_SUBOP_ENABLED)
 #include "vectorization/functions/Md5ConcatWsFusion.h"
+#endif
 
 namespace omniruntime::vectorization {
 using namespace omniruntime::expressions;
@@ -611,6 +613,7 @@ void ExprEval::Visit(const IsNullExpr &e)
 
 bool ExprEval::TryEvaluateMd5ConcatWsFusion(const FuncExpr &e)
 {
+#if defined(OMNI_SUBOP_ENABLED)
     const auto fusionPlan = Md5ConcatWsFusion::Match(e);
     if (fusionPlan.has_value()) {
         std::vector<DataTypeId> fusedArgTypes(fusionPlan->concatWs->arguments.size());
@@ -629,6 +632,9 @@ bool ExprEval::TryEvaluateMd5ConcatWsFusion(const FuncExpr &e)
             return true;
         }
     }
+#else
+    (void)e;
+#endif
     return false;
 }
 
