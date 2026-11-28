@@ -5,8 +5,48 @@
 
 #include "count_column_aggregator.h"
 
+#include <limits>
+
+#ifdef OMNI_SUBOP_ENABLED
+#include "omni_subop_aggregate_hook.h"
+#endif
+
 namespace omniruntime {
 namespace op {
+
+#ifdef OMNI_SUBOP_ENABLED
+namespace {
+struct CountHookContext {
+    BaseVector *vector;
+    int32_t rowOffset;
+    const std::shared_ptr<NullsHelper> *nullMap;
+};
+
+bool CountHookNullAt(void *rawContext, int32_t row)
+{
+    const auto *context = static_cast<const CountHookContext *>(rawContext);
+    return context->nullMap != nullptr && *context->nullMap != nullptr &&
+        (**context->nullMap)[row] != 0;
+}
+
+int64_t CountHookPartialAt(void *rawContext, int32_t row)
+{
+    const auto *context = static_cast<const CountHookContext *>(rawContext);
+    const auto vectorRow = context->rowOffset + row;
+    if (context->vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
+        return static_cast<vec::ConstVector<int64_t> *>(context->vector)->GetConstValue();
+    }
+    if (context->vector->GetEncoding() == vec::OMNI_DICTIONARY) {
+        auto *values = reinterpret_cast<int64_t *>(GetValuesFromDict<OMNI_LONG>(context->vector));
+        auto *indices = GetIdsFromDict<OMNI_LONG>(context->vector);
+        return values[indices[vectorRow]];
+    }
+    auto *values = reinterpret_cast<int64_t *>(GetValuesFromVector<OMNI_LONG>(context->vector));
+    return values[vectorRow];
+}
+} // namespace
+#endif
+
 template <bool addIf>
 VECTORIZE_LOOP NO_INLINE void AddConditionalCountRaw(int64_t &res, const size_t rowCount, const NullsHelper &condition)
 {
@@ -56,6 +96,25 @@ void CountColumnAggregator<IN_ID, OUT_ID>::ProcessSingleInternalFunction(Aggrega
     const int32_t rowOffset, const int32_t rowCount, const std::shared_ptr<NullsHelper> nullMap)
 {
     auto *countState = CountState::CastState(state);
+#ifdef OMNI_SUBOP_ENABLED
+    if (rowCount >= 0) {
+        CountHookContext context{vector, rowOffset, &nullMap};
+        const auto countAll =
+            GetType() == OMNI_AGGREGATION_TYPE_COUNT_ALL && nullMap == nullptr;
+        const omni_subop_hook::CountCallbacks callbacks{
+            &context,
+            &CountHookNullAt,
+            RAW_IN ? nullptr : &CountHookPartialAt};
+        const bool handled = RAW_IN
+            ? omni_subop_hook::CountRawSingle(
+                rowCount, &countState->count, countAll, callbacks)
+            : omni_subop_hook::CountMergeSingle(
+                rowCount, &countState->count, callbacks);
+        if (handled) {
+            return;
+        }
+    }
+#endif
     if constexpr (RAW_IN) {
         if (nullMap == nullptr) {
             countState->count += rowCount;
@@ -128,10 +187,32 @@ VECTORIZE_LOOP void CountColumnAggregator<IN_ID, OUT_ID>::ProcessGroupInternalFu
     const std::shared_ptr<NullsHelper> nullMap)
 {
     if constexpr (RAW_IN) {
+#ifdef OMNI_SUBOP_ENABLED
+        CountHookContext context{vector, rowOffset, &nullMap};
+        const auto countAll =
+            GetType() == OMNI_AGGREGATION_TYPE_COUNT_ALL && nullMap == nullptr;
+        const omni_subop_hook::CountCallbacks callbacks{
+            &context, &CountHookNullAt, nullptr};
+        if (omni_subop_hook::CountRawGrouped(
+                rowStates, countAll, callbacks,
+                static_cast<uint32_t>(aggStateOffset))) {
+            return;
+        }
+#endif
         ProcessGroupInternalFunctionForRawInput(rowStates, nullMap);
     } else {
         size_t rowCount = rowStates.size();
         int64_t unsedFlag = 0;
+#ifdef OMNI_SUBOP_ENABLED
+        CountHookContext context{vector, rowOffset, &nullMap};
+        const omni_subop_hook::CountCallbacks callbacks{
+            &context, &CountHookNullAt, &CountHookPartialAt};
+        if (omni_subop_hook::CountMergeGrouped(
+                rowStates, callbacks,
+                static_cast<uint32_t>(aggStateOffset))) {
+            return;
+        }
+#endif
 
         if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
             auto constValue = static_cast<vec::ConstVector<int64_t> *>(vector)->GetConstValue();
@@ -197,7 +278,11 @@ void CountColumnAggregator<IN_ID, OUT_ID>::ProcessGroupUnspill(std::vector<Unspi
         auto *state = CountState::CastState(row.state + aggStateOffset);
 
         auto countVector = static_cast<Vector<int64_t> *>(batch->Get(firstVecIdx));
-        auto count = countVector->GetValue(index);
+        const auto count = countVector->GetValue(index);
+        if (count < 0 || state->count > std::numeric_limits<int64_t>::max() - count) {
+            throw omniruntime::exception::OmniException("OMNI_SUBOP_COUNT_ERROR",
+                "OmniSubOperator count spill merge rejected invalid state or overflow");
+        }
         state->count += count;
     }
 }

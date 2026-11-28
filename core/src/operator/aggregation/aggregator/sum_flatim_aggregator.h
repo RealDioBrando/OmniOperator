@@ -9,6 +9,9 @@
 #include "aggregator.h"
 #include "simd/func/reduce.h"
 #include "sum_int64_sve_hash_agg.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "omni_subop_aggregate_hook.h"
+#endif
 
 namespace omniruntime {
 namespace op {
@@ -83,6 +86,83 @@ template <DataTypeId IN_ID, DataTypeId OUT_ID> class SumFlatIMAggregator : publi
     };
 #pragma pack(pop)
 
+#ifdef OMNI_SUBOP_ENABLED
+    struct SumHookContext {
+        std::vector<AggregateState *> *rowStates;
+        AggregateState *singleState;
+        BaseVector *vector;
+        int32_t rowOffset;
+        const std::shared_ptr<NullsHelper> *nullMap;
+        size_t stateOffset;
+    };
+
+    static int64_t SumHookValueAt(void *rawContext, int32_t row)
+    {
+        if constexpr (IN_ID != OMNI_LONG || OUT_ID != OMNI_LONG) {
+            return 0;
+        } else {
+            const auto *context = static_cast<const SumHookContext *>(rawContext);
+            const auto vectorRow = context->rowOffset + row;
+            if (context->vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
+                return static_cast<int64_t>(
+                    static_cast<vec::ConstVector<InType> *>(context->vector)->GetConstValue());
+            }
+            if (context->vector->GetEncoding() == vec::OMNI_DICTIONARY) {
+                auto *values = reinterpret_cast<InType *>(
+                    GetValuesFromDict<IN_ID>(context->vector));
+                auto *indices = GetIdsFromDict<IN_ID>(context->vector);
+                return static_cast<int64_t>(values[indices[vectorRow]]);
+            }
+            auto *values = reinterpret_cast<InType *>(
+                GetValuesFromVector<IN_ID>(context->vector));
+            return static_cast<int64_t>(values[vectorRow]);
+        }
+    }
+
+    static bool SumHookNullAt(void *rawContext, int32_t row)
+    {
+        const auto *context = static_cast<const SumHookContext *>(rawContext);
+        return context->nullMap != nullptr && *context->nullMap != nullptr &&
+            (**context->nullMap)[row] != 0;
+    }
+
+    static AggregateState *SumHookBaseAt(const SumHookContext &context, int32_t row)
+    {
+        return context.rowStates != nullptr
+            ? (*context.rowStates)[static_cast<size_t>(row)]
+            : context.singleState;
+    }
+
+    static int64_t *SumHookStateValueAt(void *rawContext, int32_t row)
+    {
+        if constexpr (IN_ID != OMNI_LONG || OUT_ID != OMNI_LONG) {
+            return nullptr;
+        } else {
+            const auto *context = static_cast<const SumHookContext *>(rawContext);
+            return &SumFlatState::CastState(
+                SumHookBaseAt(*context, row) + context->stateOffset)->value;
+        }
+    }
+
+    static bool SumHookStateInitializedAt(void *rawContext, int32_t row)
+    {
+        const auto *context = static_cast<const SumHookContext *>(rawContext);
+        return SumFlatState::CastState(
+            SumHookBaseAt(*context, row) + context->stateOffset)->valueState !=
+            AggValueState::EMPTY_VALUE;
+    }
+
+    static void SumHookMarkStateInitializedAt(void *rawContext, int32_t row)
+    {
+        const auto *context = static_cast<const SumHookContext *>(rawContext);
+        auto *state = SumFlatState::CastState(
+            SumHookBaseAt(*context, row) + context->stateOffset);
+        if (state->valueState == AggValueState::EMPTY_VALUE) {
+            state->valueState = AggValueState::NORMAL;
+        }
+    }
+#endif
+
 public:
     SumFlatIMAggregator(const DataTypes &inputTypes, const DataTypes &outputTypes, std::vector<int32_t> &channels,
         bool inputRaw, bool outputPartial, bool isOverflowAsNull)
@@ -121,6 +201,13 @@ public:
         const std::shared_ptr<NullsHelper> nullMap)
     {
         if (inputRaw) {
+#ifdef OMNI_SUBOP_ENABLED
+            if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
+                if (TrySharedSumRaw(rowStates, vector, rowOffset, nullMap)) {
+                    return;
+                }
+            }
+#endif
             if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
                 auto constValue = static_cast<vec::ConstVector<InType> *>(vector)->GetConstValue();
                 if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
@@ -172,6 +259,13 @@ public:
                 }
             }
         } else {
+#ifdef OMNI_SUBOP_ENABLED
+            if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
+                if (TrySharedSumMerge(rowStates, vector, rowOffset, nullMap)) {
+                    return;
+                }
+            }
+#endif
             // no dictionary in input when stage is not partial
             ProcessGroupInternalFinal(rowStates, vector, rowOffset, nullMap);
         }
@@ -226,6 +320,13 @@ public:
     {
         SumFlatState *sumFlatState = SumFlatState::CastState(state);
         if (inputRaw) {
+#ifdef OMNI_SUBOP_ENABLED
+            if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
+                if (TrySharedSumSingle(state, vector, rowOffset, rowCount, nullMap)) {
+                    return;
+                }
+            }
+#endif
             if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
                 if (nullMap == nullptr) {
                     auto constValue = static_cast<vec::ConstVector<InType> *>(vector)->GetConstValue();
@@ -259,9 +360,115 @@ public:
                 }
             }
         } else {
+#ifdef OMNI_SUBOP_ENABLED
+            if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
+                if (TrySharedSumSingle(state, vector, rowOffset, rowCount, nullMap)) {
+                    return;
+                }
+            }
+#endif
             ProcessSingleInternalFinal(state, vector, rowOffset, rowCount, nullMap);
         }
     }
+
+#ifdef OMNI_SUBOP_ENABLED
+    bool TrySharedSumSingle(
+        AggregateState *state,
+        BaseVector *vector,
+        int32_t rowOffset,
+        int32_t rowCount,
+        const std::shared_ptr<NullsHelper> &nullMap) {
+        if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
+            SumFlatState *sumState = SumFlatState::CastState(state + aggStateOffset);
+            if (sumState->valueState == AggValueState::OVERFLOWED) {
+                return false;
+            }
+            SumHookContext context{
+                nullptr, state, vector, rowOffset, &nullMap, aggStateOffset};
+            const omni_subop_hook::Int64SumCallbacks callbacks{
+                &context,
+                &SumHookValueAt,
+                &SumHookNullAt,
+                &SumHookStateValueAt,
+                &SumHookStateInitializedAt,
+                &SumHookMarkStateInitializedAt};
+            bool initialized = sumState->valueState != AggValueState::EMPTY_VALUE;
+            if (!omni_subop_hook::Int64SumRawSingle(
+                    rowCount, &sumState->value, &initialized, callbacks)) {
+                return false;
+            }
+            if (initialized) {
+                sumState->valueState = AggValueState::NORMAL;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool TrySharedSumRaw(
+        std::vector<AggregateState *> &rowStates,
+        BaseVector *vector,
+        int32_t rowOffset,
+        const std::shared_ptr<NullsHelper> &nullMap) {
+        if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
+            for (auto *base : rowStates) {
+                if (base == nullptr) {
+                    throw omniruntime::exception::OmniException(
+                        "OMNI_SUBOP_AGGREGATE_ERROR",
+                        "OmniSubOperator int64 SUM received a null group state");
+                }
+                if (SumFlatState::CastState(base + aggStateOffset)->valueState ==
+                    AggValueState::OVERFLOWED) {
+                    return false;
+                }
+            }
+            SumHookContext context{
+                &rowStates, nullptr, vector, rowOffset, &nullMap, aggStateOffset};
+            const omni_subop_hook::Int64SumCallbacks callbacks{
+                &context,
+                &SumHookValueAt,
+                &SumHookNullAt,
+                &SumHookStateValueAt,
+                &SumHookStateInitializedAt,
+                &SumHookMarkStateInitializedAt};
+            return omni_subop_hook::Int64SumRawGrouped(
+                static_cast<int32_t>(rowStates.size()), callbacks);
+        }
+        return false;
+    }
+
+    bool TrySharedSumMerge(
+        std::vector<AggregateState *> &rowStates,
+        BaseVector *vector,
+        int32_t rowOffset,
+        const std::shared_ptr<NullsHelper> &nullMap) {
+        if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
+            for (auto *base : rowStates) {
+                if (base == nullptr) {
+                    throw omniruntime::exception::OmniException(
+                        "OMNI_SUBOP_AGGREGATE_ERROR",
+                        "OmniSubOperator int64 SUM merge received a null group state");
+                }
+                if (SumFlatState::CastState(base + aggStateOffset)->valueState ==
+                    AggValueState::OVERFLOWED) {
+                    return false;
+                }
+            }
+            SumHookContext context{
+                &rowStates, nullptr, vector, rowOffset, &nullMap, aggStateOffset};
+            const omni_subop_hook::Int64SumCallbacks callbacks{
+                &context,
+                &SumHookValueAt,
+                &SumHookNullAt,
+                &SumHookStateValueAt,
+                &SumHookStateInitializedAt,
+                &SumHookMarkStateInitializedAt};
+            return omni_subop_hook::Int64SumMergeGrouped(
+                static_cast<int32_t>(rowStates.size()), callbacks);
+        }
+        return false;
+    }
+#endif
 
     size_t GetStateSize() override
     {

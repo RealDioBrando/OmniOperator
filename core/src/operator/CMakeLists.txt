@@ -6,6 +6,14 @@ file(GLOB AGG_SRC ${CMAKE_CURRENT_LIST_DIR}/aggregation/*.cpp
 list(FILTER AGG_SRC EXCLUDE REGEX "sum_int64_sve_hash_agg_sve\\.cpp$")
 add_library(op_agg_obj OBJECT ${AGG_SRC})
 
+if(OMNI_SUBOP_ENABLED)
+    # The aggregate hook TU is the only OmniOperator TU that includes the
+    # OmniSubOperator adapters; its imported target supplies include/ and links
+    # libomni_subop.so.
+    target_compile_definitions(op_agg_obj PRIVATE OMNI_SUBOP_ENABLED=1)
+    target_link_libraries(op_agg_obj PRIVATE omni_subop)
+endif()
+
 # join (join/ + join/sortmergejoin/)
 file(GLOB JOIN_SRC ${CMAKE_CURRENT_LIST_DIR}/join/*.cpp
                    ${CMAKE_CURRENT_LIST_DIR}/join/sortmergejoin/*.cpp)
@@ -57,6 +65,10 @@ add_library(${OP_TARGET} SHARED
     $<TARGET_OBJECTS:compute_obj>
     $<TARGET_OBJECTS:plannode_obj>
 )
+
+if(OMNI_SUBOP_ENABLED)
+  target_link_libraries(${OP_TARGET} PRIVATE omni_subop)
+endif()
 
 # Spark sum(bigint) HashAgg SVE kernel: Linux aarch64 only, compile with +sve.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND

@@ -7,6 +7,9 @@
 
 #include <cstring>
 #include "typed_aggregator.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "omni_subop_aggregate_hook.h"
+#endif
 
 namespace omniruntime {
 namespace op {
@@ -285,6 +288,109 @@ protected:
 
     void ProcessSingleInternal(AggregateState *state, BaseVector *vector, const int32_t rowOffset,
         const int32_t rowCount, const std::shared_ptr<NullsHelper> nullMap) override;
+
+#ifdef OMNI_SUBOP_ENABLED
+    struct DecimalSumHookContext {
+        std::vector<AggregateState *> *rowStates;
+        BaseVector *vector;
+        int32_t rowOffset;
+        const std::shared_ptr<NullsHelper> *nullMap;
+        size_t stateOffset;
+    };
+
+    template <typename T = InType>
+    static omni_subop_hook::DecimalInt128 ToHookDecimal(const T &value)
+    {
+        if constexpr (std::is_same_v<T, Decimal128>) {
+            return static_cast<omni_subop_hook::DecimalInt128>(value.ToInt128());
+        } else if constexpr (std::is_arithmetic_v<T>) {
+            return static_cast<omni_subop_hook::DecimalInt128>(value);
+        } else {
+            return 0;
+        }
+    }
+
+    static omni_subop_hook::DecimalInt128 DecimalSumHookValueAt(
+        void *rawContext, int32_t row)
+    {
+        if constexpr (IN_ID != OMNI_DECIMAL64 && IN_ID != OMNI_DECIMAL128) {
+            return 0;
+        } else {
+            const auto *context = static_cast<const DecimalSumHookContext *>(rawContext);
+            const int32_t vectorRow = context->rowOffset + row;
+            if (context->vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
+                auto constValue = static_cast<vec::ConstVector<InType> *>(
+                    context->vector)->GetConstValue();
+                return ToHookDecimal(constValue);
+            }
+            if (context->vector->GetEncoding() == vec::OMNI_DICTIONARY) {
+                auto *values = reinterpret_cast<InType *>(
+                    GetValuesFromDict<IN_ID>(context->vector));
+                auto *indices = GetIdsFromDict<IN_ID>(context->vector);
+                return ToHookDecimal(values[indices[vectorRow]]);
+            }
+            auto *values = reinterpret_cast<InType *>(
+                GetValuesFromVector<IN_ID>(context->vector));
+            return ToHookDecimal(values[vectorRow]);
+        }
+    }
+
+    static bool DecimalSumHookNullAt(void *rawContext, int32_t row)
+    {
+        const auto *context = static_cast<const DecimalSumHookContext *>(rawContext);
+        return context->nullMap != nullptr && *context->nullMap != nullptr &&
+            (**context->nullMap)[row] != 0;
+    }
+
+    static omni_subop_hook::DecimalState DecimalSumHookLoadStateAt(
+        void *rawContext, int32_t row)
+    {
+        if constexpr (IN_ID != OMNI_DECIMAL64 && IN_ID != OMNI_DECIMAL128) {
+            return {};
+        } else {
+            const auto *context = static_cast<const DecimalSumHookContext *>(rawContext);
+            const auto *sumState = SumState::ConstCastState(
+                (*context->rowStates)[static_cast<size_t>(row)] + context->stateOffset);
+            omni_subop_hook::DecimalState state;
+            state.sum = ToHookDecimal(sumState->value);
+            state.count = sumState->count;
+            state.invalid = sumState->count < 0;
+            return state;
+        }
+    }
+
+    static void DecimalSumHookStoreStateAt(
+        void *rawContext, int32_t row, omni_subop_hook::DecimalState state)
+    {
+        if constexpr (IN_ID != OMNI_DECIMAL64 && IN_ID != OMNI_DECIMAL128) {
+            return;
+        } else {
+            const auto *context = static_cast<const DecimalSumHookContext *>(rawContext);
+            auto *sumState = SumState::CastState(
+                (*context->rowStates)[static_cast<size_t>(row)] + context->stateOffset);
+            sumState->value = Decimal128(state.sum);
+            sumState->count = state.invalid ? -1 : state.count;
+        }
+    }
+
+    bool TrySharedDecimalSumRaw(std::vector<AggregateState *> &rowStates, BaseVector *vector,
+        const int32_t rowOffset, const std::shared_ptr<NullsHelper> &nullMap)
+    {
+        if constexpr (IN_ID == OMNI_DECIMAL64 || IN_ID == OMNI_DECIMAL128) {
+            DecimalSumHookContext context{
+                &rowStates, vector, rowOffset, &nullMap, aggStateOffset};
+            const omni_subop_hook::DecimalSumCallbacks callbacks{
+                &context,
+                &DecimalSumHookValueAt,
+                &DecimalSumHookNullAt,
+                &DecimalSumHookLoadStateAt,
+                &DecimalSumHookStoreStateAt};
+            return omni_subop_hook::DecimalSumRawGrouped(
+                rowStates, static_cast<uint32_t>(aggStateOffset), callbacks);
+        }
+        return false;
+    }
+#endif
 
     void ProcessGroupInternal(std::vector<AggregateState *> &rowStates, BaseVector *vector, const int32_t rowOffset,
         const std::shared_ptr<NullsHelper> nullMap) override;
