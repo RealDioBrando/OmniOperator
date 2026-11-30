@@ -411,90 +411,90 @@ public:
             }
 #endif
             if (!usedSubOpHash) {
-            std::vector<SerHashColMeta> colMeta(probeHashColCount);
-            mem::SimpleArenaAllocator hashArena;
-            for (int32_t k = 0; k < probeHashColCount; ++k) {
-                auto& m = colMeta[k];
-                m.nulls = dv[k].Nulls();
-                m.hasher = nullptr;
-                m.arena = nullptr;
-                auto layout = dv[k].GetLayout();
-                auto typeId = probeHashColumns[k]->GetTypeId();
-                auto w = PackedBitWidth(static_cast<int32_t>(typeId));
-                if (w == 0) {
-                    if (typeId == type::OMNI_VARCHAR || typeId == type::OMNI_CHAR ||
-                        typeId == type::OMNI_VARBINARY) {
-                        auto enc = dv[k].Base()->GetEncoding();
-                        if (enc == OMNI_ENCODING_CONST) {
-                            auto sv = static_cast<ConstVector<std::string_view>*>(dv[k].Base())->GetConstValue();
-                            m.constStr = {sv.data(), static_cast<uint32_t>(sv.size())};
-                            m.hasher = &SerHashVarcharCol<OMNI_ENCODING_CONST>;
-                        } else if (enc == OMNI_DICTIONARY) {
-                            m.container = static_cast<Vector<DictionaryContainer<std::string_view>>*>(dv[k].Base());
-                            m.hasher = &SerHashVarcharCol<OMNI_DICTIONARY>;
-                        } else {
-                            m.container = static_cast<Vector<LargeStringContainer<std::string_view>>*>(dv[k].Base());
-                            m.hasher = &SerHashVarcharCol<OMNI_FLAT>;
-                        }
-                    } else if (typeId == type::OMNI_ARRAY) {
-                        m.container = dv[k].Base();
-                        m.arena = &hashArena;
-                        m.hasher = &SerHashComplexCol<1>;
-                    } else if (typeId == type::OMNI_MAP) {
-                        m.container = dv[k].Base();
-                        m.arena = &hashArena;
-                        m.hasher = &SerHashComplexCol<2>;
-                    } else if (typeId == type::OMNI_ROW) {
-                        m.container = dv[k].Base();
-                        m.arena = &hashArena;
-                        m.hasher = &SerHashComplexCol<3>;
-                    }
-                } else {
-                    switch (w) {
-                        case 8:
-                            SetupSerHashFixedCol<int8_t>(m, dv[k], layout);
-                            break;
-                        case 16:
-                            SetupSerHashFixedCol<int16_t>(m, dv[k], layout);
-                            break;
-                        case 32:
-                            SetupSerHashFixedCol<int32_t>(m, dv[k], layout);
-                            break;
-                        case 64:
-                            SetupSerHashFixedCol<int64_t>(m, dv[k], layout);
-                            break;
-                        case 128:
-                            m.flatPtr = dv[k].template FlatValues<Decimal128>();
-                            if (layout == vec::DVecLayout::Constant) {
-                                *reinterpret_cast<Decimal128*>(m.constBuf) =
-                                    dv[k].template GetConstValue<Decimal128>();
-                            }
-                            m.ids = dv[k].Ids();
-                            m.hasher = layout == vec::DVecLayout::Flat
-                                ? &SerHashDecimal128Col<vec::DVecLayout::Flat>
-                                : layout == vec::DVecLayout::Constant
-                                ? &SerHashDecimal128Col<vec::DVecLayout::Constant>
-                                : &SerHashDecimal128Col<vec::DVecLayout::Dictionary>;
-                            break;
-                        default: break;
-                    }
-                }
-            }
-            for (int32_t pos = probeStart; pos < probeEnd; ++pos) {
-                int32_t idx = pos - probeStart;
-                chainHeads[idx] = nullptr;
-                if (probeNulls[pos]) {
-                    isNulls[idx] = 1;
-                    continue;
-                }
-                int64_t hash = 0;
+                std::vector<SerHashColMeta> colMeta(probeHashColCount);
+                mem::SimpleArenaAllocator hashArena;
                 for (int32_t k = 0; k < probeHashColCount; ++k) {
-                    const auto& m = colMeta[k];
-                    if (m.hasher) hash = SerFastHashMix(hash, m.hasher(m, pos));
+                    auto& m = colMeta[k];
+                    m.nulls = dv[k].Nulls();
+                    m.hasher = nullptr;
+                    m.arena = nullptr;
+                    auto layout = dv[k].GetLayout();
+                    auto typeId = probeHashColumns[k]->GetTypeId();
+                    auto w = PackedBitWidth(static_cast<int32_t>(typeId));
+                    if (w == 0) {
+                        if (typeId == type::OMNI_VARCHAR || typeId == type::OMNI_CHAR ||
+                            typeId == type::OMNI_VARBINARY) {
+                            auto enc = dv[k].Base()->GetEncoding();
+                            if (enc == OMNI_ENCODING_CONST) {
+                                auto sv = static_cast<ConstVector<std::string_view>*>(dv[k].Base())->GetConstValue();
+                                m.constStr = {sv.data(), static_cast<uint32_t>(sv.size())};
+                                m.hasher = &SerHashVarcharCol<OMNI_ENCODING_CONST>;
+                            } else if (enc == OMNI_DICTIONARY) {
+                                m.container = static_cast<Vector<DictionaryContainer<std::string_view>>*>(dv[k].Base());
+                                m.hasher = &SerHashVarcharCol<OMNI_DICTIONARY>;
+                            } else {
+                                m.container = static_cast<Vector<LargeStringContainer<std::string_view>>*>(dv[k].Base());
+                                m.hasher = &SerHashVarcharCol<OMNI_FLAT>;
+                            }
+                        } else if (typeId == type::OMNI_ARRAY) {
+                            m.container = dv[k].Base();
+                            m.arena = &hashArena;
+                            m.hasher = &SerHashComplexCol<1>;
+                        } else if (typeId == type::OMNI_MAP) {
+                            m.container = dv[k].Base();
+                            m.arena = &hashArena;
+                            m.hasher = &SerHashComplexCol<2>;
+                        } else if (typeId == type::OMNI_ROW) {
+                            m.container = dv[k].Base();
+                            m.arena = &hashArena;
+                            m.hasher = &SerHashComplexCol<3>;
+                        }
+                    } else {
+                        switch (w) {
+                            case 8:
+                                SetupSerHashFixedCol<int8_t>(m, dv[k], layout);
+                                break;
+                            case 16:
+                                SetupSerHashFixedCol<int16_t>(m, dv[k], layout);
+                                break;
+                            case 32:
+                                SetupSerHashFixedCol<int32_t>(m, dv[k], layout);
+                                break;
+                            case 64:
+                                SetupSerHashFixedCol<int64_t>(m, dv[k], layout);
+                                break;
+                            case 128:
+                                m.flatPtr = dv[k].template FlatValues<Decimal128>();
+                                if (layout == vec::DVecLayout::Constant) {
+                                    *reinterpret_cast<Decimal128*>(m.constBuf) =
+                                        dv[k].template GetConstValue<Decimal128>();
+                                }
+                                m.ids = dv[k].Ids();
+                                m.hasher = layout == vec::DVecLayout::Flat
+                                    ? &SerHashDecimal128Col<vec::DVecLayout::Flat>
+                                    : layout == vec::DVecLayout::Constant
+                                    ? &SerHashDecimal128Col<vec::DVecLayout::Constant>
+                                    : &SerHashDecimal128Col<vec::DVecLayout::Dictionary>;
+                                break;
+                            default: break;
+                        }
+                    }
                 }
-                rowHashes[idx] = hash;
-                positions[idx] = pos;
-            }
+                for (int32_t pos = probeStart; pos < probeEnd; ++pos) {
+                    int32_t idx = pos - probeStart;
+                    chainHeads[idx] = nullptr;
+                    if (probeNulls[pos]) {
+                        isNulls[idx] = 1;
+                        continue;
+                    }
+                    int64_t hash = 0;
+                    for (int32_t k = 0; k < probeHashColCount; ++k) {
+                        const auto& m = colMeta[k];
+                        if (m.hasher) hash = SerFastHashMix(hash, m.hasher(m, pos));
+                    }
+                    rowHashes[idx] = hash;
+                    positions[idx] = pos;
+                }
             }
             }
             if (numRows > 0 && serHandlers_[partitionMask]) {

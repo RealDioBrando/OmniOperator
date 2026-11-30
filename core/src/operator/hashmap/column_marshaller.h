@@ -495,41 +495,41 @@ public:
         }
 #endif
         if (!usedSubOpHash) {
-        for (int32_t i = 0; i < groupColNum; ++i) {
-            auto type = decodedCols[i].GetTypeId();
-            if (type == type::OMNI_ARRAY) {
-                DoArrayHashWithDecode(decodedCols[i], rowsNum, i > 0);
-            } else if (type == type::OMNI_ROW) {
-                DoRowHash(decodedCols[i].Base(), rowsNum, workingHashVals);
-            } else {
-                #define HASH_DECODE_DISPATCH(TID) \
-                    case TID: \
-                        DoHashWithDecode<TID>(decodedCols[i], rowsNum, i > 0); \
-                        break;
+            for (int32_t i = 0; i < groupColNum; ++i) {
+                auto type = decodedCols[i].GetTypeId();
+                if (type == type::OMNI_ARRAY) {
+                    DoArrayHashWithDecode(decodedCols[i], rowsNum, i > 0);
+                } else if (type == type::OMNI_ROW) {
+                    DoRowHash(decodedCols[i].Base(), rowsNum, workingHashVals);
+                } else {
+                    #define HASH_DECODE_DISPATCH(TID) \
+                        case TID: \
+                            DoHashWithDecode<TID>(decodedCols[i], rowsNum, i > 0); \
+                            break;
 
-                switch (type) {
-                    HASH_DECODE_DISPATCH(type::OMNI_BYTE)
-                    HASH_DECODE_DISPATCH(type::OMNI_SHORT)
-                    HASH_DECODE_DISPATCH(type::OMNI_INT)
-                    HASH_DECODE_DISPATCH(type::OMNI_DATE32)
-                    HASH_DECODE_DISPATCH(type::OMNI_TIME32)
-                    HASH_DECODE_DISPATCH(type::OMNI_LONG)
-                    HASH_DECODE_DISPATCH(type::OMNI_TIMESTAMP)
-                    HASH_DECODE_DISPATCH(type::OMNI_DECIMAL64)
-                    HASH_DECODE_DISPATCH(type::OMNI_DATE64)
-                    HASH_DECODE_DISPATCH(type::OMNI_TIME64)
-                    HASH_DECODE_DISPATCH(type::OMNI_DOUBLE)
-                    HASH_DECODE_DISPATCH(type::OMNI_FLOAT)
-                    HASH_DECODE_DISPATCH(type::OMNI_DECIMAL128)
-                    HASH_DECODE_DISPATCH(type::OMNI_BOOLEAN)
-                    HASH_DECODE_DISPATCH(type::OMNI_VARCHAR)
-                    HASH_DECODE_DISPATCH(type::OMNI_CHAR)
-                    HASH_DECODE_DISPATCH(type::OMNI_VARBINARY)
-                    default: break;
+                    switch (type) {
+                        HASH_DECODE_DISPATCH(type::OMNI_BYTE)
+                        HASH_DECODE_DISPATCH(type::OMNI_SHORT)
+                        HASH_DECODE_DISPATCH(type::OMNI_INT)
+                        HASH_DECODE_DISPATCH(type::OMNI_DATE32)
+                        HASH_DECODE_DISPATCH(type::OMNI_TIME32)
+                        HASH_DECODE_DISPATCH(type::OMNI_LONG)
+                        HASH_DECODE_DISPATCH(type::OMNI_TIMESTAMP)
+                        HASH_DECODE_DISPATCH(type::OMNI_DECIMAL64)
+                        HASH_DECODE_DISPATCH(type::OMNI_DATE64)
+                        HASH_DECODE_DISPATCH(type::OMNI_TIME64)
+                        HASH_DECODE_DISPATCH(type::OMNI_DOUBLE)
+                        HASH_DECODE_DISPATCH(type::OMNI_FLOAT)
+                        HASH_DECODE_DISPATCH(type::OMNI_DECIMAL128)
+                        HASH_DECODE_DISPATCH(type::OMNI_BOOLEAN)
+                        HASH_DECODE_DISPATCH(type::OMNI_VARCHAR)
+                        HASH_DECODE_DISPATCH(type::OMNI_CHAR)
+                        HASH_DECODE_DISPATCH(type::OMNI_VARBINARY)
+                        default: break;
+                    }
+                    #undef HASH_DECODE_DISPATCH
                 }
-                #undef HASH_DECODE_DISPATCH
             }
-        }
         }
 
         table->EmplaceBatch(
