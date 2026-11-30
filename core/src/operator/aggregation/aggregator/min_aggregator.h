@@ -11,6 +11,9 @@
 
 #include "typed_aggregator.h"
 #include "min_varchar_aggregator.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "omni_subop_aggregate_hook.h"
+#endif
 
 namespace omniruntime {
 namespace op {
@@ -170,6 +173,104 @@ public:
 protected:
     MinAggregator(const DataTypes &inputTypes, const DataTypes &outputTypes, std::vector<int32_t> &channels,
         const bool inputRaw, const bool outputPartial, const bool isOverflowAsNull);
+
+#ifdef OMNI_SUBOP_ENABLED
+    struct MinMaxHookContext {
+        std::vector<AggregateState *> *rowStates;
+        BaseVector *vector;
+        int32_t rowOffset;
+        const std::shared_ptr<NullsHelper> *nullMap;
+        size_t stateOffset;
+    };
+
+    static int64_t MinMaxHookValueAt(void *rawContext, int32_t row)
+    {
+        if constexpr (IN_ID != OMNI_LONG || OUT_ID != OMNI_LONG) {
+            return 0;
+        } else {
+            const auto *context = static_cast<const MinMaxHookContext *>(rawContext);
+            const int32_t vectorRow = context->rowOffset + row;
+            if (context->vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
+                return static_cast<int64_t>(
+                    static_cast<vec::ConstVector<InType> *>(context->vector)->GetConstValue());
+            }
+            if (context->vector->GetEncoding() == vec::OMNI_DICTIONARY) {
+                auto *values = reinterpret_cast<InType *>(
+                    GetValuesFromDict<IN_ID>(context->vector));
+                auto *indices = GetIdsFromDict<IN_ID>(context->vector);
+                return static_cast<int64_t>(values[indices[vectorRow]]);
+            }
+            auto *values = reinterpret_cast<InType *>(
+                GetValuesFromVector<IN_ID>(context->vector));
+            return static_cast<int64_t>(values[vectorRow]);
+        }
+    }
+
+    static bool MinMaxHookNullAt(void *rawContext, int32_t row)
+    {
+        const auto *context = static_cast<const MinMaxHookContext *>(rawContext);
+        return context->nullMap != nullptr && *context->nullMap != nullptr &&
+            (**context->nullMap)[row] != 0;
+    }
+
+    static omni_subop_hook::MinMaxState MinMaxHookLoadStateAt(
+        void *rawContext, int32_t row)
+    {
+        if constexpr (IN_ID != OMNI_LONG || OUT_ID != OMNI_LONG) {
+            return {};
+        } else {
+            const auto *context = static_cast<const MinMaxHookContext *>(rawContext);
+            const auto *state = MinState::CastState(
+                (*context->rowStates)[static_cast<size_t>(row)] + context->stateOffset);
+            return omni_subop_hook::MinMaxState{
+                state->value, state->valueState != AggValueState::EMPTY_VALUE};
+        }
+    }
+
+    static void MinMaxHookStoreStateAt(
+        void *rawContext, int32_t row, omni_subop_hook::MinMaxState state)
+    {
+        if constexpr (IN_ID != OMNI_LONG || OUT_ID != OMNI_LONG) {
+            return;
+        } else {
+            const auto *context = static_cast<const MinMaxHookContext *>(rawContext);
+            auto *dest = MinState::CastState(
+                (*context->rowStates)[static_cast<size_t>(row)] + context->stateOffset);
+            dest->value = state.value;
+            dest->valueState = state.initialized
+                ? AggValueState::NORMAL : AggValueState::EMPTY_VALUE;
+        }
+    }
+
+    bool TrySharedMinMaxRaw(std::vector<AggregateState *> &rowStates, BaseVector *vector,
+        const int32_t rowOffset, const std::shared_ptr<NullsHelper> &nullMap)
+    {
+        if constexpr (IN_ID == OMNI_LONG && OUT_ID == OMNI_LONG) {
+            for (auto *base : rowStates) {
+                if (base == nullptr) {
+                    throw omniruntime::exception::OmniException(
+                        "OMNI_SUBOP_AGGREGATE_ERROR",
+                        "OmniSubOperator int64 min/max received a null group state");
+                }
+                if (MinState::CastState(base + aggStateOffset)->valueState ==
+                    AggValueState::OVERFLOWED) {
+                    return false;
+                }
+            }
+            MinMaxHookContext context{
+                &rowStates, vector, rowOffset, &nullMap, aggStateOffset};
+            const omni_subop_hook::MinMaxCallbacks callbacks{
+                &context,
+                &MinMaxHookValueAt,
+                &MinMaxHookNullAt,
+                &MinMaxHookLoadStateAt,
+                &MinMaxHookStoreStateAt};
+            return omni_subop_hook::MinMaxRawGrouped(
+                rowStates, static_cast<uint32_t>(aggStateOffset), false, callbacks);
+        }
+        return false;
+    }
+#endif
 
     void ProcessSingleInternal(AggregateState *state, BaseVector *vector, const int32_t rowOffset,
         const int32_t rowCount, const std::shared_ptr<NullsHelper> nullMap) override;

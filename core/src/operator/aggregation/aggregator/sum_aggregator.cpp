@@ -177,6 +177,11 @@ template <DataTypeId IN_ID, DataTypeId OUT_ID>
 void SumAggregator<IN_ID, OUT_ID>::ProcessGroupInternal(std::vector<AggregateState *> &rowStates, BaseVector *vector,
     const int32_t rowOffset, const std::shared_ptr<NullsHelper> nullMap)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (inputRaw && TrySharedDecimalSumRaw(rowStates, vector, rowOffset, nullMap)) {
+        return;
+    }
+#endif
     if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
         if (nullMap == nullptr) {
             auto constValue = static_cast<vec::ConstVector<InType> *>(vector)->GetConstValue();

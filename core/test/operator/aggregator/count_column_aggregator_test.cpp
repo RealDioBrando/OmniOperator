@@ -4,6 +4,7 @@
  * Covers all supported input types: scalar, string, decimal, complex (array, map, row).
  */
 
+#include <limits>
 #include <memory>
 #include <vector>
 #include <gtest/gtest.h>
@@ -485,4 +486,432 @@ namespace omniruntime {
             inputTypes, outputTypes, channels, rawIn, partialOut, isOverflowAsNull);
         EXPECT_EQ(countAllAgg, nullptr);
     }
+
+    // ---- Grouped shared-kernel compatibility ----
+
+    TEST(CountColumnAggregatorTest, GroupedRawCountMatchesNativeSemantics)
+    {
+        const int32_t rowCount = 6;
+        std::vector<int32_t> channels = {0};
+        auto executionContext = std::make_unique<ExecutionContext>();
+
+        auto columnAgg = CountColumnAggregatorFactory().CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(columnAgg, nullptr);
+        columnAgg->SetExecutionContext(executionContext.get());
+
+        auto columnState0 = NewAndInitState(columnAgg.get());
+        auto columnState1 = NewAndInitState(columnAgg.get());
+        std::vector<AggregateState *> columnStates = {
+            columnState0.get(), columnState0.get(), columnState1.get(),
+            columnState1.get(), columnState0.get(), columnState1.get()};
+
+        auto *columnValues = new Vector<int64_t>(rowCount);
+        for (int32_t row = 0; row < rowCount; ++row) {
+            columnValues->SetValue(row, row + 1);
+        }
+        columnValues->SetNull(1);
+        columnValues->SetNull(4);
+        VectorBatch *columnBatch = new VectorBatch(rowCount);
+        columnBatch->Append(columnValues);
+
+        columnAgg->ProcessGroup(columnStates, columnBatch, 0);
+        EXPECT_EQ(1, *ExtractValueFromState<int64_t>(columnState0.get()));
+        EXPECT_EQ(3, *ExtractValueFromState<int64_t>(columnState1.get()));
+        VectorHelper::FreeVecBatch(columnBatch);
+
+        auto allAgg = CountAllAggregatorFactory().CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(NoneType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(allAgg, nullptr);
+        allAgg->SetExecutionContext(executionContext.get());
+
+        auto allState0 = NewAndInitState(allAgg.get());
+        auto allState1 = NewAndInitState(allAgg.get());
+        std::vector<AggregateState *> allStates = {
+            allState0.get(), allState0.get(), allState1.get(),
+            allState1.get(), allState0.get(), allState1.get()};
+
+        auto *anyValues = new Vector<int64_t>(rowCount);
+        for (int32_t row = 0; row < rowCount; ++row) {
+            anyValues->SetValue(row, row + 1);
+        }
+        anyValues->SetNull(1);
+        anyValues->SetNull(4);
+        VectorBatch *allBatch = new VectorBatch(rowCount);
+        allBatch->Append(anyValues);
+
+        allAgg->ProcessGroup(allStates, allBatch, 0);
+        EXPECT_EQ(3, *ExtractValueFromState<int64_t>(allState0.get()));
+        EXPECT_EQ(3, *ExtractValueFromState<int64_t>(allState1.get()));
+        VectorHelper::FreeVecBatch(allBatch);
+    }
+
+    TEST(CountColumnAggregatorTest, GroupedPartialMergeAcrossEncodings)
+    {
+        const int32_t rowCount = 6;
+        std::vector<int32_t> channels = {0};
+        auto executionContext = std::make_unique<ExecutionContext>();
+
+        auto createPartialAgg = [&]() {
+            return CountColumnAggregatorFactory().CreateAggregator(
+                *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+                *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, false, false, false);
+        };
+
+        auto flatAgg = createPartialAgg();
+        ASSERT_NE(flatAgg, nullptr);
+        flatAgg->SetExecutionContext(executionContext.get());
+        auto flatState0 = NewAndInitState(flatAgg.get());
+        auto flatState1 = NewAndInitState(flatAgg.get());
+        std::vector<AggregateState *> flatStates = {
+            flatState0.get(), flatState0.get(), flatState1.get(),
+            flatState1.get(), flatState0.get(), flatState1.get()};
+        auto *flatValues = new Vector<int64_t>(rowCount);
+        for (int32_t row = 0; row < rowCount; ++row) {
+            flatValues->SetValue(row, row + 1);
+        }
+        flatValues->SetNull(2);
+        flatValues->SetNull(5);
+        VectorBatch *flatBatch = new VectorBatch(rowCount);
+        flatBatch->Append(flatValues);
+        flatAgg->ProcessGroup(flatStates, flatBatch, 0);
+        EXPECT_EQ(8, *ExtractValueFromState<int64_t>(flatState0.get()));
+        EXPECT_EQ(4, *ExtractValueFromState<int64_t>(flatState1.get()));
+        VectorHelper::FreeVecBatch(flatBatch);
+
+        auto constAgg = createPartialAgg();
+        ASSERT_NE(constAgg, nullptr);
+        constAgg->SetExecutionContext(executionContext.get());
+        auto constState0 = NewAndInitState(constAgg.get());
+        auto constState1 = NewAndInitState(constAgg.get());
+        std::vector<AggregateState *> constStates = {
+            constState0.get(), constState1.get(), constState0.get(), constState1.get()};
+        VectorBatch *constBatch = new VectorBatch(4);
+        constBatch->Append(new ConstVector<int64_t>(7L, OMNI_LONG, 4));
+        constAgg->ProcessGroup(constStates, constBatch, 0);
+        EXPECT_EQ(14, *ExtractValueFromState<int64_t>(constState0.get()));
+        EXPECT_EQ(14, *ExtractValueFromState<int64_t>(constState1.get()));
+        VectorHelper::FreeVecBatch(constBatch);
+
+        auto dictAgg = createPartialAgg();
+        ASSERT_NE(dictAgg, nullptr);
+        dictAgg->SetExecutionContext(executionContext.get());
+        auto dictState0 = NewAndInitState(dictAgg.get());
+        auto dictState1 = NewAndInitState(dictAgg.get());
+        std::vector<AggregateState *> dictStates = {
+            dictState0.get(), dictState1.get(), dictState0.get(), dictState1.get()};
+        auto *dictBase = new Vector<int64_t>(4);
+        for (int32_t row = 0; row < 4; ++row) {
+            dictBase->SetValue(row, row + 1);
+        }
+        int32_t ids[4] = {0, 1, 2, 3};
+        VectorBatch *dictBatch = new VectorBatch(4);
+        dictBatch->Append(CreateDictionary<OMNI_LONG>(dictBase, ids, 4));
+        dictAgg->ProcessGroup(dictStates, dictBatch, 0);
+        EXPECT_EQ(4, *ExtractValueFromState<int64_t>(dictState0.get()));
+        EXPECT_EQ(6, *ExtractValueFromState<int64_t>(dictState1.get()));
+        VectorHelper::FreeVecBatch(dictBatch);
+    }
+    TEST(CountColumnAggregatorTest, SingleGroupRawAndMergeAcrossEncodings)
+    {
+        std::vector<int32_t> channels = {0};
+        auto executionContext = std::make_unique<ExecutionContext>();
+
+        auto rawAgg = CountColumnAggregatorFactory().CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(rawAgg, nullptr);
+        rawAgg->SetExecutionContext(executionContext.get());
+
+        auto constRawState = NewAndInitState(rawAgg.get());
+        VectorBatch *constRawBatch = new VectorBatch(4);
+        constRawBatch->Append(new ConstVector<int64_t>(7L, OMNI_LONG, 4));
+        rawAgg->ProcessGroup(constRawState.get(), constRawBatch, 0, 4);
+        EXPECT_EQ(4, *ExtractValueFromState<int64_t>(constRawState.get()));
+        VectorHelper::FreeVecBatch(constRawBatch);
+
+        auto dictRawState = NewAndInitState(rawAgg.get());
+        auto *dictRawBase = new Vector<int64_t>(4);
+        dictRawBase->SetValue(0, 1);
+        dictRawBase->SetNull(1);
+        dictRawBase->SetValue(2, 3);
+        dictRawBase->SetValue(3, 4);
+        int32_t ids[4] = {0, 1, 2, 3};
+        VectorBatch *dictRawBatch = new VectorBatch(4);
+        dictRawBatch->Append(CreateDictionary<OMNI_LONG>(dictRawBase, ids, 4));
+        rawAgg->ProcessGroup(dictRawState.get(), dictRawBatch, 0, 4);
+        EXPECT_EQ(3, *ExtractValueFromState<int64_t>(dictRawState.get()));
+        VectorHelper::FreeVecBatch(dictRawBatch);
+
+        auto mergeAgg = CountColumnAggregatorFactory().CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, false, false, false);
+        ASSERT_NE(mergeAgg, nullptr);
+        mergeAgg->SetExecutionContext(executionContext.get());
+
+        auto constMergeState = NewAndInitState(mergeAgg.get());
+        VectorBatch *constMergeBatch = new VectorBatch(4);
+        constMergeBatch->Append(new ConstVector<int64_t>(5L, OMNI_LONG, 4));
+        mergeAgg->ProcessGroup(constMergeState.get(), constMergeBatch, 0, 4);
+        EXPECT_EQ(20, *ExtractValueFromState<int64_t>(constMergeState.get()));
+        VectorHelper::FreeVecBatch(constMergeBatch);
+
+        auto dictMergeState = NewAndInitState(mergeAgg.get());
+        auto *dictMergeBase = new Vector<int64_t>(4);
+        for (int32_t row = 0; row < 4; ++row) {
+            dictMergeBase->SetValue(row, row + 1);
+        }
+        VectorBatch *dictMergeBatch = new VectorBatch(4);
+        dictMergeBatch->Append(CreateDictionary<OMNI_LONG>(dictMergeBase, ids, 4));
+        mergeAgg->ProcessGroup(dictMergeState.get(), dictMergeBatch, 0, 4);
+        EXPECT_EQ(10, *ExtractValueFromState<int64_t>(dictMergeState.get()));
+        VectorHelper::FreeVecBatch(dictMergeBatch);
+    }
+
+    TEST(CountColumnAggregatorTest, CountAllSingleGroupHonorsFilterMask)
+    {
+        constexpr int32_t rowCount = 6;
+        auto executionContext = std::make_unique<ExecutionContext>();
+        std::vector<int32_t> channels = {-1};
+        auto agg = CountAllAggregatorFactory().CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(NoneType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(agg, nullptr);
+        agg->SetExecutionContext(executionContext.get());
+
+        auto state = NewAndInitState(agg.get());
+        VectorBatch *batch = new VectorBatch(rowCount);
+        batch->Append(BuildCountInputColumn(LongType(), rowCount, rowCount));
+        auto *filter = new Vector<bool>(rowCount);
+        for (int32_t row = 0; row < rowCount; ++row) {
+            filter->SetValue(row, row % 2 == 0);
+        }
+        batch->Append(filter);
+
+        agg->ProcessGroupFilter(state.get(), batch, 0, 1);
+        EXPECT_EQ(3, *ExtractValueFromState<int64_t>(state.get()));
+        VectorHelper::FreeVecBatch(batch);
+    }
+
+    TEST(CountColumnAggregatorTest, CountAllGroupedHonorsFilterMask)
+    {
+        constexpr int32_t rowCount = 6;
+        auto executionContext = std::make_unique<ExecutionContext>();
+        std::vector<int32_t> channels = {-1};
+        auto agg = CountAllAggregatorFactory().CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(NoneType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(agg, nullptr);
+        agg->SetExecutionContext(executionContext.get());
+
+        auto state0 = NewAndInitState(agg.get());
+        auto state1 = NewAndInitState(agg.get());
+        std::vector<AggregateState *> rowStates = {
+            state0.get(), state1.get(), state0.get(), state1.get(), state0.get(), state1.get()};
+        VectorBatch *batch = new VectorBatch(rowCount);
+        batch->Append(BuildCountInputColumn(LongType(), rowCount, rowCount));
+        auto *filter = new Vector<bool>(rowCount);
+        const bool selected[rowCount] = {true, false, true, true, false, false};
+        for (int32_t row = 0; row < rowCount; ++row) {
+            filter->SetValue(row, selected[row]);
+        }
+        batch->Append(filter);
+
+        agg->ProcessGroupFilter(rowStates, 0, batch, 1, 0);
+        EXPECT_EQ(2, *ExtractValueFromState<int64_t>(state0.get()));
+        EXPECT_EQ(1, *ExtractValueFromState<int64_t>(state1.get()));
+        VectorHelper::FreeVecBatch(batch);
+    }
+    TEST(CountColumnAggregatorTest, SharedStateSpillRestoreAndFinalExtraction)
+    {
+        CountColumnAggregatorFactory factory;
+        std::vector<int32_t> channels = {0};
+        auto executionContext = std::make_unique<ExecutionContext>();
+        auto agg = factory.CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(agg, nullptr);
+        agg->SetExecutionContext(executionContext.get());
+        agg->SetStateOffset(0);
+
+        constexpr int32_t groupCount = 2;
+        std::unique_ptr<AggregateState[]> groupStateBuffer =
+            std::make_unique<AggregateState[]>(agg->GetStateSize() * groupCount);
+        std::vector<AggregateState *> groupStates;
+        for (int32_t group = 0; group < groupCount; ++group) {
+            groupStates.push_back(groupStateBuffer.get() + group * agg->GetStateSize());
+        }
+        agg->InitStates(groupStates);
+
+        VectorBatch *rawBatch = new VectorBatch(6);
+        rawBatch->Append(BuildCountInputColumn(LongType(), 6, 6));
+        std::vector<AggregateState *> rowStates = {
+            groupStates[0], groupStates[1], groupStates[0],
+            groupStates[1], groupStates[0], groupStates[0]};
+        agg->ProcessGroup(rowStates, rawBatch, 0);
+        EXPECT_EQ(4, *ExtractValueFromState<int64_t>(groupStates[0]));
+        EXPECT_EQ(2, *ExtractValueFromState<int64_t>(groupStates[1]));
+
+        auto *spillCounts = new Vector<int64_t>(groupCount);
+        std::vector<BaseVector *> spillVectors = {spillCounts};
+        agg->ExtractValuesForSpill(groupStates, spillVectors);
+        EXPECT_EQ(4, spillCounts->GetValue(0));
+        EXPECT_EQ(2, spillCounts->GetValue(1));
+
+        std::unique_ptr<AggregateState[]> restoredStateBuffer =
+            std::make_unique<AggregateState[]>(agg->GetStateSize() * groupCount);
+        std::vector<AggregateState *> restoredStates;
+        for (int32_t group = 0; group < groupCount; ++group) {
+            restoredStates.push_back(restoredStateBuffer.get() + group * agg->GetStateSize());
+        }
+        agg->InitStates(restoredStates);
+        *ExtractValueFromState<int64_t>(restoredStates[0]) = 10;
+        *ExtractValueFromState<int64_t>(restoredStates[1]) = 20;
+
+        VectorBatch *spillBatch = new VectorBatch(groupCount);
+        spillBatch->Append(spillCounts);
+        std::vector<UnspillRowInfo> unspillRows = {
+            UnspillRowInfo{restoredStates[0], spillBatch, 0},
+            UnspillRowInfo{restoredStates[1], spillBatch, 1}};
+        int32_t vectorIndex = 0;
+        agg->ProcessGroupUnspill(unspillRows, groupCount, vectorIndex);
+        EXPECT_EQ(1, vectorIndex);
+        EXPECT_EQ(14, *ExtractValueFromState<int64_t>(restoredStates[0]));
+        EXPECT_EQ(22, *ExtractValueFromState<int64_t>(restoredStates[1]));
+
+        auto *finalCounts = new Vector<int64_t>(groupCount);
+        std::vector<BaseVector *> finalVectors = {finalCounts};
+        agg->ExtractValuesBatch(restoredStates, finalVectors, 0, groupCount);
+        EXPECT_EQ(14, finalCounts->GetValue(0));
+        EXPECT_EQ(22, finalCounts->GetValue(1));
+        delete finalCounts;
+
+        VectorHelper::FreeVecBatch(spillBatch);
+        VectorHelper::FreeVecBatch(rawBatch);
+    }
+
+    TEST(CountColumnAggregatorTest, SpillOverflowIsFatalAndLeavesState)
+    {
+        CountColumnAggregatorFactory factory;
+        std::vector<int32_t> channels = {0};
+        auto executionContext = std::make_unique<ExecutionContext>();
+        auto agg = factory.CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(agg, nullptr);
+        agg->SetExecutionContext(executionContext.get());
+        agg->SetStateOffset(0);
+
+        auto state = NewAndInitState(agg.get());
+        *ExtractValueFromState<int64_t>(state.get()) = std::numeric_limits<int64_t>::max() - 1;
+        VectorBatch *batch = new VectorBatch(1);
+        auto *spillCount = new Vector<int64_t>(1);
+        spillCount->SetValue(0, 2);
+        batch->Append(spillCount);
+        std::vector<UnspillRowInfo> rows = {
+            UnspillRowInfo{state.get(), batch, 0}};
+        int32_t vectorIndex = 0;
+        EXPECT_THROW(
+            agg->ProcessGroupUnspill(rows, 1, vectorIndex),
+            omniruntime::exception::OmniException);
+        EXPECT_EQ(
+            *ExtractValueFromState<int64_t>(state.get()),
+            std::numeric_limits<int64_t>::max() - 1);
+        VectorHelper::FreeVecBatch(batch);
+    }
+
+    TEST(CountColumnAggregatorTest, MixedStateSerdePreservesSharedCount)
+    {
+        CountColumnAggregatorFactory factory;
+        std::vector<int32_t> channels = {0};
+        auto executionContext = std::make_unique<ExecutionContext>();
+        auto agg = factory.CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(agg, nullptr);
+        agg->SetExecutionContext(executionContext.get());
+
+        auto sourceState = NewAndInitState(agg.get());
+        auto targetState = NewAndInitState(agg.get());
+        VectorBatch *batch = new VectorBatch(7);
+        batch->Append(BuildCountInputColumn(LongType(), 7, 7));
+        agg->ProcessGroup(sourceState.get(), batch, 0, 7);
+        EXPECT_EQ(7, *ExtractValueFromState<int64_t>(sourceState.get()));
+        *ExtractValueFromState<int64_t>(targetState.get()) = 5;
+
+        const MixedStateSerdeOps *ops = agg->GetMixedStateSerdeOps();
+        ASSERT_NE(ops, nullptr);
+        std::vector<uint8_t> serialized(static_cast<size_t>(ops->size(sourceState.get())));
+        uint8_t *serializedEnd = ops->serialize(sourceState.get(), serialized.data());
+        EXPECT_EQ(serialized.data() + serialized.size(), serializedEnd);
+        const uint8_t *mergedEnd = ops->merge(agg.get(), targetState.get(), serialized.data());
+        EXPECT_EQ(serialized.data() + serialized.size(), mergedEnd);
+        EXPECT_EQ(12, *ExtractValueFromState<int64_t>(targetState.get()));
+
+        VectorHelper::FreeVecBatch(batch);
+    }
+#ifdef OMNI_SUBOP_ENABLED
+    TEST(CountColumnAggregatorTest, SharedKernelFailuresDoNotFallBack)
+    {
+        CountColumnAggregatorFactory factory;
+        std::vector<int32_t> channels = {0};
+        auto executionContext = std::make_unique<ExecutionContext>();
+        auto agg = factory.CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(agg, nullptr);
+        agg->SetExecutionContext(executionContext.get());
+
+        auto state = NewAndInitState(agg.get());
+        auto *value = ExtractValueFromState<int64_t>(state.get());
+        VectorBatch *batch = new VectorBatch(1);
+        batch->Append(new ConstVector<int64_t>(1L, OMNI_LONG, 1));
+
+        *value = -1;
+        EXPECT_THROW(agg->ProcessGroup(state.get(), batch, 0, 1),
+            omniruntime::exception::OmniException);
+        EXPECT_EQ(-1, *value);
+
+        *value = std::numeric_limits<int64_t>::max();
+        EXPECT_THROW(agg->ProcessGroup(state.get(), batch, 0, 1),
+            omniruntime::exception::OmniException);
+        EXPECT_EQ(std::numeric_limits<int64_t>::max(), *value);
+
+        VectorHelper::FreeVecBatch(batch);
+    }
+#endif
+#ifdef OMNI_SUBOP_ENABLED
+    TEST(CountColumnAggregatorTest, GroupedHookHonorsRowOffsetInNullMap)
+    {
+        CountColumnAggregatorFactory factory;
+        std::vector<int32_t> channels = {0};
+        auto executionContext = std::make_unique<ExecutionContext>();
+        auto agg = factory.CreateAggregator(
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(),
+            *AggregatorUtil::WrapWithDataTypes(LongType()).get(), channels, true, false, false);
+        ASSERT_NE(agg, nullptr);
+        agg->SetExecutionContext(executionContext.get());
+
+        auto state = NewAndInitState(agg.get());
+        std::vector<AggregateState *> rowStates(2, state.get());
+
+        auto *column = new Vector<int64_t>(4);
+        column->SetValue(0, 1);
+        column->SetValue(1, 2);
+        column->SetNull(2);
+        column->SetValue(3, 4);
+        auto *batch = new VectorBatch(4);
+        batch->Append(column);
+
+        // Only rows 1 and 2 are processed. NullsHelper has already been shifted
+        // by rowOffset=1, so the hook must read nullAt(row), not nullAt(row + 1).
+        agg->ProcessGroup(rowStates, batch, 1);
+        EXPECT_EQ(1, *ExtractValueFromState<int64_t>(state.get()));
+
+        VectorHelper::FreeVecBatch(batch);
+    }
+#endif
+
 }

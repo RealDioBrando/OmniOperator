@@ -159,6 +159,31 @@ include_directories(SYSTEM core/src)
 include_directories(SYSTEM core)
 include_directories(${CMAKE_INSTALL_PREFIX}/lib/APL/include)
 
+option(OMNI_SUBOP_ENABLED "Enable opt-in OmniSubOperator aggregate micro-operators" OFF)
+set(
+  OMNI_SUBOP_ROOT
+  ""
+  CACHE PATH
+  "OmniSubOperator install prefix containing lib/libomni_subop.so and include/")
+if(OMNI_SUBOP_ENABLED)
+    if(NOT OMNI_SUBOP_ROOT)
+        message(
+          FATAL_ERROR
+          "OMNI_SUBOP_ENABLED=ON requires -DOMNI_SUBOP_ROOT=<install prefix>")
+    endif()
+    if(NOT EXISTS "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so")
+        message(
+          FATAL_ERROR
+          "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so not found - build and install OmniSubOperator first")
+    endif()
+    add_library(omni_subop SHARED IMPORTED GLOBAL)
+    set_target_properties(
+      omni_subop
+      PROPERTIES
+        IMPORTED_LOCATION "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so"
+        INTERFACE_INCLUDE_DIRECTORIES "${OMNI_SUBOP_ROOT}/include")
+endif()
+
 # compile library
 add_subdirectory(core)
 

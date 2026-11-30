@@ -229,6 +229,66 @@ TEST(SparkSumLongHashAggTest, FinalStagePartialSums)
     delete out1;
 }
 
+TEST(SparkSumLongHashAggTest, SpillRestoreAndFinalExtraction)
+{
+    auto executionContext = std::make_unique<ExecutionContext>();
+    auto agg = MakeSparkSumLong();
+    agg->SetExecutionContext(executionContext.get());
+
+    constexpr int32_t rowCount = 4;
+    auto sourceGroups = MakeGroups(agg.get(), 2);
+    std::vector<AggregateState *> sourceRows = {
+        sourceGroups.groups[0], sourceGroups.groups[1], sourceGroups.groups[0], sourceGroups.groups[1]};
+    auto *sourceColumn = new Vector<int64_t>(rowCount);
+    sourceColumn->SetValue(0, 10);
+    sourceColumn->SetValue(1, 20);
+    sourceColumn->SetValue(2, 30);
+    sourceColumn->SetValue(3, 40);
+    auto *sourceBatch = new VectorBatch(rowCount);
+    sourceBatch->Append(sourceColumn);
+    agg->ProcessGroup(sourceRows, sourceBatch, 0);
+
+    auto *spillValues = new Vector<int64_t>(2);
+    std::vector<BaseVector *> spillVec = {spillValues};
+    agg->ExtractValuesForSpill(sourceGroups.groups, spillVec);
+    EXPECT_EQ(40, spillValues->GetValue(0));
+    EXPECT_EQ(60, spillValues->GetValue(1));
+
+    auto destinationGroups = MakeGroups(agg.get(), 2);
+    std::vector<AggregateState *> destinationRows = {
+        destinationGroups.groups[0], destinationGroups.groups[1]};
+    auto *destinationColumn = new Vector<int64_t>(2);
+    destinationColumn->SetValue(0, 5);
+    destinationColumn->SetValue(1, 7);
+    auto *destinationBatch = new VectorBatch(2);
+    destinationBatch->Append(destinationColumn);
+    agg->ProcessGroup(destinationRows, destinationBatch, 0);
+
+    auto *spillBatch = new VectorBatch(2);
+    spillBatch->Append(spillValues);
+    std::vector<UnspillRowInfo> unspillRows = {
+        UnspillRowInfo{destinationGroups.groups[0], spillBatch, 0},
+        UnspillRowInfo{destinationGroups.groups[1], spillBatch, 1}};
+    int32_t vectorIndex = 0;
+    agg->ProcessGroupUnspill(unspillRows, 2, vectorIndex);
+    EXPECT_EQ(1, vectorIndex);
+
+    auto *out0 = new Vector<int64_t>(1);
+    auto *out1 = new Vector<int64_t>(1);
+    std::vector<BaseVector *> extract0 = {out0};
+    std::vector<BaseVector *> extract1 = {out1};
+    agg->ExtractValues(destinationGroups.groups[0], extract0, 0);
+    agg->ExtractValues(destinationGroups.groups[1], extract1, 0);
+    EXPECT_EQ(45, out0->GetValue(0));
+    EXPECT_EQ(67, out1->GetValue(0));
+
+    VectorHelper::FreeVecBatch(spillBatch);
+    VectorHelper::FreeVecBatch(destinationBatch);
+    VectorHelper::FreeVecBatch(sourceBatch);
+    delete out0;
+    delete out1;
+}
+
 TEST(SparkSumLongHashAggTest, LargeBatchWithNulls)
 {
     auto executionContext = std::make_unique<ExecutionContext>();
@@ -310,4 +370,92 @@ TEST(SparkSumLongHashAggTest, CanUseSveGateIsStable)
     const bool b = CanUseSveHashAggSumInt64();
     EXPECT_EQ(a, b);
 }
+
+TEST(SparkSumLongHashAggTest, MixedStateSerdeEmptyNormalOverflow)
+{
+    auto agg = MakeSparkSumLong();
+    ASSERT_TRUE(agg->SupportsMixedStateSerde());
+
+    auto source = MakeGroups(agg.get(), 3);
+    auto *sourceEmpty = reinterpret_cast<SumInt64FlatState *>(source.groups[0]);
+    auto *sourceNormal = reinterpret_cast<SumInt64FlatState *>(source.groups[1]);
+    auto *sourceOverflow = reinterpret_cast<SumInt64FlatState *>(source.groups[2]);
+    sourceEmpty->value = 0;
+    sourceEmpty->valueState = AggValueState::EMPTY_VALUE;
+    sourceNormal->value = 12;
+    sourceNormal->valueState = AggValueState::NORMAL;
+    sourceOverflow->value = 0;
+    sourceOverflow->valueState = AggValueState::OVERFLOWED;
+
+    const int32_t stateSize = agg->GetMixedStateSerializeSize(source.groups[0]);
+    EXPECT_GT(stateSize, 0);
+    std::vector<uint8_t> wire(static_cast<size_t>(stateSize) * source.groups.size());
+    auto *cursor = wire.data();
+    for (auto *group : source.groups) {
+        cursor = agg->SerializeMixedState(group, cursor);
+    }
+    EXPECT_EQ(cursor, wire.data() + wire.size());
+
+    auto destination = MakeGroups(agg.get(), 3);
+    const uint8_t *reader = wire.data();
+    for (auto *group : destination.groups) {
+        reader = agg->MergeMixedState(group, reader);
+    }
+    EXPECT_EQ(reader, wire.data() + wire.size());
+
+    auto *destinationEmpty = reinterpret_cast<SumInt64FlatState *>(destination.groups[0]);
+    auto *destinationNormal = reinterpret_cast<SumInt64FlatState *>(destination.groups[1]);
+    auto *destinationOverflow = reinterpret_cast<SumInt64FlatState *>(destination.groups[2]);
+    EXPECT_EQ(AggValueState::EMPTY_VALUE, destinationEmpty->valueState);
+    EXPECT_EQ(AggValueState::NORMAL, destinationNormal->valueState);
+    EXPECT_EQ(12, destinationNormal->value);
+    EXPECT_EQ(AggValueState::OVERFLOWED, destinationOverflow->valueState);
+
+    auto existing = MakeGroups(agg.get(), 1);
+    auto *existingNormal = reinterpret_cast<SumInt64FlatState *>(existing.groups[0]);
+    existingNormal->value = 5;
+    existingNormal->valueState = AggValueState::NORMAL;
+    agg->MergeMixedState(existing.groups[0], wire.data() + stateSize);
+    EXPECT_EQ(17, existingNormal->value);
+    EXPECT_EQ(AggValueState::NORMAL, existingNormal->valueState);
+
+    auto *out = new Vector<int64_t>(3);
+    std::vector<BaseVector *> outputs = {out};
+    agg->ExtractValuesBatch(destination.groups, outputs, 0, 3);
+    EXPECT_TRUE(out->IsNull(0));
+    EXPECT_FALSE(out->IsNull(1));
+    EXPECT_EQ(12, out->GetValue(1));
+    EXPECT_TRUE(out->IsNull(2));
+    delete out;
+}
+#ifdef OMNI_SUBOP_ENABLED
+TEST(SparkSumLongHashAggTest, GroupedHookHonorsRowOffsetInNullMap)
+{
+    auto executionContext = std::make_unique<ExecutionContext>();
+    auto agg = MakeSparkSumLong();
+    agg->SetExecutionContext(executionContext.get());
+
+    auto groups = MakeGroups(agg.get(), 1);
+    std::vector<AggregateState *> rowStates = {groups.groups[0], groups.groups[0]};
+    auto *column = new Vector<int64_t>(4);
+    column->SetValue(0, 999);
+    column->SetValue(1, 100);
+    column->SetNull(2);
+    column->SetValue(3, 200);
+    auto *batch = new VectorBatch(4);
+    batch->Append(column);
+
+    // Process rows 1 and 2 only. NullsHelper is shifted by rowOffset=1.
+    agg->ProcessGroup(rowStates, batch, 1);
+
+    auto *out = new Vector<int64_t>(1);
+    std::vector<BaseVector *> extract = {out};
+    agg->ExtractValues(groups.groups[0], extract, 0);
+    EXPECT_EQ(100, out->GetValue(0));
+
+    VectorHelper::FreeVecBatch(batch);
+    delete out;
+}
+#endif
+
 } // namespace omniruntime

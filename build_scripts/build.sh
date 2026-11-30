@@ -97,6 +97,23 @@ else
 fi
 echo "-- Exclude Batch Functions"
 OPTIONS+=" -DEXCLUDE_BATCH_FUNCTIONS=ON"
+
+if [ "${OMNI_SUBOP_ENABLED}" = "ON" ]; then
+  if [ -z "${OMNI_SUBOP_ROOT}" ]; then
+    echo "ERROR: OMNI_SUBOP_ENABLED=ON requires OMNI_SUBOP_ROOT=<install prefix>" >&2
+    exit 1
+  fi
+  if [ "${OMNI_SUBOP_ROOT#* }" != "${OMNI_SUBOP_ROOT}" ]; then
+    echo "ERROR: OMNI_SUBOP_ROOT contains whitespace: ${OMNI_SUBOP_ROOT}" >&2
+    exit 1
+  fi
+  if [ ! -f "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so" ]; then
+    echo "ERROR: ${OMNI_SUBOP_ROOT}/lib/libomni_subop.so not found" >&2
+    exit 1
+  fi
+  OPTIONS+=" -DOMNI_SUBOP_ENABLED=ON -DOMNI_SUBOP_ROOT=${OMNI_SUBOP_ROOT}"
+fi
+
 print_gcc_lib
 
 # need to delete the CMakeCache.txt to refresh the options
@@ -112,3 +129,8 @@ OMNI_BUILD_INFO="$OMNI_HOME/lib/omni-build-info.properties"
   printf 'omni_revision=%s\n' "$(git -C "$SOURCE_DIR" rev-parse HEAD)"
   printf 'omni_revision_time=%s\n' "$(git -C "$SOURCE_DIR" show -s --format=%ci HEAD)"
 } > "$OMNI_BUILD_INFO"
+
+if [ "${OMNI_SUBOP_ENABLED}" = "ON" ]; then
+  \cp -f "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so" "${OMNI_HOME}/lib/"
+  echo "-- Deployed libomni_subop.so to ${OMNI_HOME}/lib/"
+fi
