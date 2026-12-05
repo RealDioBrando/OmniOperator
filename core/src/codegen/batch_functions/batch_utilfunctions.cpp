@@ -295,8 +295,8 @@ extern "C" DLLEXPORT void InExprString(int32_t cmpCnt, int64_t *cmpValues, int64
         bool hasNull = false;
         for (int32_t j = 0; j < cmpCnt; ++j) {
             if (!toCmpBool[i] && !cmpNullsList[j][i]) {
-                if (StrCompare(reinterpret_cast<char *>(toCmpValue[i]), toCmpLength[i],
-                    reinterpret_cast<char *>(cmpValuesList[j][i]), cmpLengthsList[j][i]) == 0) {
+                if (StrCompare(reinterpret_cast<const char *>(toCmpValue[i]), toCmpLength[i],
+                    reinterpret_cast<const char *>(cmpValuesList[j][i]), cmpLengthsList[j][i]) == 0) {
                     finalResult[i] = true;
                     break;
                 }
@@ -339,8 +339,8 @@ extern "C" DLLEXPORT void InSubqueryExprString(const uint8_t **subqueryValues, c
         bool matched = false;
         for (int32_t j = 0; j < subqueryRowCount; ++j) {
             if (!subqueryNulls[j]) {
-                if (StrCompare(reinterpret_cast<char *>(probeValue[i]), probeLength[i],
-                    reinterpret_cast<char *>(subqueryValues[j]), subqueryLengths[j]) == 0) {
+                if (StrCompare(reinterpret_cast<const char *>(probeValue[i]), probeLength[i],
+                    reinterpret_cast<const char *>(subqueryValues[j]), subqueryLengths[j]) == 0) {
                     finalResult[i] = true;
                     matched = true;
                     break;
