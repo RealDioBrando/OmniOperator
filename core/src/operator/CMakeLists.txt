@@ -4,8 +4,18 @@ file(GLOB AGG_SRC ${CMAKE_CURRENT_LIST_DIR}/aggregation/*.cpp
                   ${CMAKE_CURRENT_LIST_DIR}/aggregation/aggregator/regr/*.cpp)
 # SVE TU must not use the default march; exclude from glob and add conditionally below.
 list(FILTER AGG_SRC EXCLUDE REGEX "sum_int64_sve_hash_agg_sve\\.cpp$")
+if(OMNI_SUBOP_ENABLED)
+    list(APPEND AGG_SRC ${CMAKE_CURRENT_LIST_DIR}/aggregation/aggregator/omni_subop_aggregate_v3.cpp)
+endif()
 add_library(op_agg_obj OBJECT ${AGG_SRC})
 
+if(OMNI_SUBOP_ENABLED)
+    target_compile_definitions(op_agg_obj PRIVATE OMNI_SUBOP_ENABLED=1)
+    if(OMNI_SUBOP_TEST_HOOKS)
+        target_compile_definitions(op_agg_obj PRIVATE OMNI_SUBOP_TEST_HOOKS=1)
+    endif()
+    target_link_libraries(op_agg_obj PRIVATE omni_subop)
+endif()
 # join (join/ + join/sortmergejoin/)
 file(GLOB JOIN_SRC ${CMAKE_CURRENT_LIST_DIR}/join/*.cpp
                    ${CMAKE_CURRENT_LIST_DIR}/join/sortmergejoin/*.cpp)
@@ -78,6 +88,10 @@ target_precompile_headers(${OP_TARGET} PRIVATE
         <type/data_type.h>
 )
 
+if(OMNI_SUBOP_ENABLED)
+    target_compile_definitions(${OP_TARGET} PUBLIC OMNI_SUBOP_ENABLED=1)
+    target_link_libraries(${OP_TARGET} PRIVATE omni_subop)
+endif()
 # dependent libraries
 target_link_libraries(${OP_TARGET} PUBLIC
     expression vectorization io_core

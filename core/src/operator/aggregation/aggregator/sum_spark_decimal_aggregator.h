@@ -7,20 +7,41 @@
 #define OMNI_RUNTIME_SUM_SPARK_DECIMAL_AGGREGATOR_H
 
 #include <cstring>
+#include <limits>
 #include "aggregator.h"
+#include "sum_aggregator.h"
 #include "type/decimal_operations.h"
 #include "type/decimal128.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "omni_subop_aggregate_v3.h"
+#endif
 
 namespace omniruntime {
 namespace op {
-template <typename InDecimalType, typename OutDecimalType, bool HasNullFlag, typename StateType>
+inline bool DecimalInputFitsI64(const Decimal128 &value, int64_t *out)
+{
+    const int64_t wideHigh = static_cast<int64_t>(value.ToInt128() >> 64);
+    if (wideHigh != (value.LowBits() & (1ULL << 63) ? -1 : 0)) {
+        return false;
+    }
+    *out = static_cast<int64_t>(value.LowBits());
+    return true;
+}
+
+inline bool DecimalInputFitsI64(int64_t value, int64_t *out)
+{
+    *out = value;
+    return true;
+}
+
+template <typename InDecimalType, typename StateDecimalType, bool HasNullFlag, typename StateType>
 VECTORIZE_LOOP NO_INLINE void AddDecimalUseRowIndex(std::vector<AggregateState *> &rowStates, const size_t aggOffset,
     const InDecimalType *__restrict dataPtr, const bool *__restrict emptyPtr,
     const std::shared_ptr<NullsHelper> nullMap = nullptr)
 {
     bool isOverflow = false;
     auto rowCount = rowStates.size();
-    using ResultIntType = std::conditional_t<std::is_same_v<OutDecimalType, Decimal128>, int128_t, int64_t>;
+    using StateIntType = std::conditional_t<std::is_same_v<StateDecimalType, Decimal128>, int128_t, int64_t>;
 
     for (size_t i = 0; i < rowCount; ++i) {
         auto *state = StateType::CastState(rowStates[i] + aggOffset);
@@ -29,7 +50,7 @@ VECTORIZE_LOOP NO_INLINE void AddDecimalUseRowIndex(std::vector<AggregateState *
             continue;
         }
 
-        ResultIntType tmpResult = 0;
+        StateIntType tmpResult = 0;
         if constexpr (HasNullFlag) {
             if ((*nullMap)[i]) {
                 // partial stage overflow , so no need to do aggregation in final
@@ -39,22 +60,26 @@ VECTORIZE_LOOP NO_INLINE void AddDecimalUseRowIndex(std::vector<AggregateState *
         }
 
         if (not emptyPtr[i]) {
-            if constexpr (std::is_same_v<OutDecimalType, Decimal128>) {
+            if constexpr (std::is_same_v<StateDecimalType, Decimal128>) {
                 auto &res = state->value;
                 tmpResult = res.ToInt128();
                 if constexpr (std::is_same_v<InDecimalType, Decimal128>) {
                     // decimal128 + decimal128 = decimal128
                     isOverflow = AddCheckedOverflow(tmpResult, dataPtr[i].ToInt128(), tmpResult);
                 } else {
-                    // decimal64 + decimal64 = decimal128
+                    // decimal64 + decimal128 = decimal128
                     isOverflow = AddCheckedOverflow(tmpResult, int128_t(dataPtr[i]), tmpResult);
                 }
-                res = OutDecimalType(tmpResult);
+                res = StateDecimalType(tmpResult);
             } else {
-                // decimal64 + decimal64 = decimal64
+                int64_t input = 0;
+                if (!DecimalInputFitsI64(dataPtr[i], &input)) {
+                    state->valueState = AggValueState::OVERFLOWED;
+                    continue;
+                }
                 tmpResult = state->value;
-                isOverflow = __builtin_add_overflow(tmpResult, dataPtr[i], &tmpResult);
-                state->value = OutDecimalType(tmpResult);
+                isOverflow = __builtin_add_overflow(tmpResult, input, &tmpResult);
+                state->value = StateDecimalType(tmpResult);
             }
 
             if (isOverflow) {
@@ -72,25 +97,55 @@ VECTORIZE_LOOP NO_INLINE void AddDecimalUseRowIndex(std::vector<AggregateState *
  * middle: decimal+boolean(isEmpty)
  * final: decimal
  */
-template <DataTypeId InDecimalId, DataTypeId OutDecimalId> class SumSparkDecimalAggregator : public TypedAggregator {
+template <DataTypeId InDecimalId, DataTypeId OutDecimalId, DataTypeId StateDecimalId = OutDecimalId>
+class SumSparkDecimalAggregator : public TypedAggregator {
 public:
+    // ResultType is the published output/vector type. StateType is the
+    // accumulator representation and may differ from the output type.
     using ResultType = typename AggNativeAndVectorType<OutDecimalId>::type;
     using ResultIntType = std::conditional_t<std::is_same_v<ResultType, Decimal128>, int128_t, int64_t>;
+    using StateType = typename AggNativeAndVectorType<StateDecimalId>::type;
     using InRawType = typename AggNativeAndVectorType<InDecimalId>::type;
 #pragma pack(push, 1)
-    struct SumSparkDecimalState : BaseState<ResultType> {
-        static const SumSparkDecimalAggregator<InDecimalId, OutDecimalId>::SumSparkDecimalState *ConstCastState(
-            const AggregateState *state)
+    struct SumSparkDecimalState {
+        StateType value;
+#ifdef OMNI_SUBOP_ENABLED
+        int64_t overflow;
+#endif
+        AggValueState valueState;
+
+        static const SumSparkDecimalAggregator<InDecimalId, OutDecimalId, StateDecimalId>::SumSparkDecimalState *
+        ConstCastState(const AggregateState *state)
         {
-            return reinterpret_cast<const SumSparkDecimalAggregator<InDecimalId, OutDecimalId>::SumSparkDecimalState *>(
-                state);
+            return reinterpret_cast<const SumSparkDecimalAggregator<
+                InDecimalId, OutDecimalId, StateDecimalId>::SumSparkDecimalState *>(state);
         }
 
-        static SumSparkDecimalAggregator<InDecimalId, OutDecimalId>::SumSparkDecimalState *CastState(
+        static SumSparkDecimalAggregator<InDecimalId, OutDecimalId, StateDecimalId>::SumSparkDecimalState *CastState(
             AggregateState *state)
         {
-            return reinterpret_cast<SumSparkDecimalAggregator<InDecimalId, OutDecimalId>::SumSparkDecimalState *>(
-                state);
+            return reinterpret_cast<SumSparkDecimalAggregator<
+                InDecimalId, OutDecimalId, StateDecimalId>::SumSparkDecimalState *>(state);
+        }
+
+        bool IsValid() const
+        {
+            return valueState != AggValueState::OVERFLOWED;
+        }
+
+        bool IsOverFlowed() const
+        {
+            return valueState == AggValueState::OVERFLOWED;
+        }
+
+        bool IsEmpty() const
+        {
+            return valueState == AggValueState::EMPTY_VALUE;
+        }
+
+        void SetOverFlow()
+        {
+            valueState = AggValueState::OVERFLOWED;
         }
 
         template <typename TypeIn, typename TypeOut> static void UpdateState(AggregateState *state, const TypeIn &in)
@@ -135,20 +190,22 @@ public:
         return sizeof(SumSparkDecimalState);
     }
 
-    static void MergeMixedStateImpl(SumSparkDecimalAggregator<InDecimalId, OutDecimalId> *,
+    static void MergeMixedStateImpl(
+        SumSparkDecimalAggregator<InDecimalId, OutDecimalId, StateDecimalId> *,
         SumSparkDecimalState *targetState, const SumSparkDecimalState *sourceState)
     {
         if (sourceState->IsOverFlowed()) {
             targetState->SetOverFlow();
         } else if (!sourceState->IsEmpty()) {
-            SumOp<ResultType, ResultType, AggValueState, StateValueHandler, false>(&targetState->value,
+            SumOp<StateType, StateType, AggValueState, StateValueHandler, false>(&targetState->value,
                 targetState->valueState, sourceState->value, 1LL);
         }
     }
 
     const MixedStateSerdeOps *GetMixedStateSerdeOps() const override
     {
-        return RawMixedStateSerde<SumSparkDecimalState, SumSparkDecimalAggregator<InDecimalId, OutDecimalId>,
+        return RawMixedStateSerde<SumSparkDecimalState,
+            SumSparkDecimalAggregator<InDecimalId, OutDecimalId, StateDecimalId>,
             &SumSparkDecimalAggregator::MergeMixedStateImpl>::Ops();
     }
 
@@ -157,6 +214,15 @@ public:
     {
         auto spillVec = static_cast<Vector<ResultType> *>(vectors[0]);
         auto rowCount = static_cast<int32_t>(groupStates.size());
+        auto writeOverflow = [&](int32_t rowIndex) {
+            int128_t overflowValue = SPILL_OVERFLOW_VALUE;
+            SetValToVector(spillVec, rowIndex, overflowValue);
+            if constexpr (isOutputPartial) {
+                spillVec->SetNull(rowIndex);
+            } else {
+                SetNullOrThrowException(spillVec, rowIndex);
+            }
+        };
         for (int32_t rowIndex = 0; rowIndex < rowCount; rowIndex++) {
             SumSparkDecimalState *state = SumSparkDecimalState::CastState(groupStates[rowIndex] + aggStateOffset);
             bool isOverflow = (state->IsOverFlowed());
@@ -168,21 +234,19 @@ public:
                 int128_t emptyValue = SPILL_EMPTY_VALUE;
                 SetValToVector(spillVec, rowIndex, emptyValue);
             } else if (isOverflow) {
-                int128_t overflowValue = SPILL_OVERFLOW_VALUE;
-                SetValToVector(spillVec, rowIndex, overflowValue);
-                if constexpr (isOutputPartial) {
-                    spillVec->SetNull(rowIndex);
-                } else {
-                    SetNullOrThrowException(spillVec, rowIndex);
-                }
+                writeOverflow(rowIndex);
             } else {
                 int128_t decodedDec;
-                if constexpr (std::is_same_v<ResultType, Decimal128>) {
+                if constexpr (std::is_same_v<StateType, Decimal128>) {
                     decodedDec = state->value.ToInt128();
                 } else {
                     decodedDec = state->value;
                 }
-                SetValToVector(spillVec, rowIndex, decodedDec);
+                if (!IsRepresentableInOutput(decodedDec)) {
+                    writeOverflow(rowIndex);
+                } else {
+                    SetValToVector(spillVec, rowIndex, decodedDec);
+                }
             }
         }
     }
@@ -198,6 +262,13 @@ public:
 
     void ExtractValues(const AggregateState *state, std::vector<BaseVector *> &vectors, int32_t rowIndex) override
     {
+#ifdef OMNI_SUBOP_ENABLED
+        if (ShouldTryAggregateV3() &&
+            TryExtractDecimal(GetAggregateV3Plans(), true, state, nullptr, vectors,
+                rowIndex, 1, aggStateOffset, outputPartial)) {
+            return;
+        }
+#endif
         const SumSparkDecimalState *sumSparkDecimalState = SumSparkDecimalState::ConstCastState(state + aggStateOffset);
         BaseVector *vector = vectors[0];
         int128_t resultDec = 0;
@@ -211,7 +282,7 @@ public:
                 SetValToVector(vector, rowIndex, resultDec);
             } else {
                 int128_t decodedDec = 0;
-                if constexpr (std::is_same_v<ResultType, Decimal128>) {
+                if constexpr (std::is_same_v<StateType, Decimal128>) {
                     decodedDec = sumSparkDecimalState->value.ToInt128();
                 } else {
                     decodedDec = sumSparkDecimalState->value;
@@ -239,7 +310,7 @@ public:
                 vector->SetNull(rowIndex);
             } else {
                 int128_t decodedDec = 0;
-                if constexpr (std::is_same_v<ResultType, Decimal128>) {
+                if constexpr (std::is_same_v<StateType, Decimal128>) {
                     decodedDec = sumSparkDecimalState->value.ToInt128();
                 } else {
                     decodedDec = sumSparkDecimalState->value;
@@ -295,7 +366,7 @@ public:
                     vector->SetNull(rowIndex);
                 }
             } else {
-                if constexpr (std::is_same_v<ResultType, Decimal128>) {
+                if constexpr (std::is_same_v<StateType, Decimal128>) {
                     decodedDec = state->value.ToInt128();
                 } else {
                     decodedDec = state->value;
@@ -321,6 +392,13 @@ public:
     void ExtractValuesBatch(std::vector<AggregateState *> &groupStates, std::vector<BaseVector *> &vectors,
         int32_t rowOffset, int32_t rowCount) override
     {
+#ifdef OMNI_SUBOP_ENABLED
+        if (ShouldTryAggregateV3() &&
+            TryExtractDecimal(GetAggregateV3Plans(), false, nullptr, &groupStates, vectors,
+                rowOffset, rowCount, aggStateOffset, outputPartial)) {
+            return;
+        }
+#endif
         if (outputPartial) {
             ExtractValuesBatchInternal<true>(groupStates, vectors, rowOffset, rowCount);
         } else {
@@ -332,7 +410,10 @@ public:
     {
         SumSparkDecimalState *sumSparkDecimalState = SumSparkDecimalState::CastState(state + aggStateOffset);
         sumSparkDecimalState->valueState = AggValueState::EMPTY_VALUE;
-        sumSparkDecimalState->value = ResultType{};
+        sumSparkDecimalState->value = StateType{};
+#ifdef OMNI_SUBOP_ENABLED
+        sumSparkDecimalState->overflow = 0;
+#endif
     }
 
     // groupState will offset aggStateOffset in initState()
@@ -354,11 +435,11 @@ public:
         auto *emptyPtr = reinterpret_cast<const bool *>(GetValuesFromVector<type::OMNI_BOOLEAN>(emptyVector));
         emptyPtr += rowOffset;
         if (nullMap == nullptr) {
-            AddDecimalUseRowIndex<InRawType, ResultType, false, SumSparkDecimalState>(rowStates, aggStateOffset,
-                dataPtr, emptyPtr);
+            AddDecimalUseRowIndex<InRawType, StateType, false, SumSparkDecimalState>(
+                rowStates, aggStateOffset, dataPtr, emptyPtr);
         } else {
-            AddDecimalUseRowIndex<InRawType, ResultType, true, SumSparkDecimalState>(rowStates, aggStateOffset, dataPtr,
-                emptyPtr, nullMap);
+            AddDecimalUseRowIndex<InRawType, StateType, true, SumSparkDecimalState>(
+                rowStates, aggStateOffset, dataPtr, emptyPtr, nullMap);
         }
     }
 
@@ -373,14 +454,9 @@ public:
             SumSparkDecimalState *state = SumSparkDecimalState::CastState(row.state + aggStateOffset);
             auto value = sumVector->GetValue(index);
             if (!sumVector->IsNull(index)) {
-                // normal case
-                if constexpr (std::is_same_v<ResultType, Decimal128>) {
-                    SumOp<ResultType, ResultType, AggValueState, StateValueHandler, false>(&state->value,
-                        state->valueState, value, 1LL);
-                } else {
-                    SumOp<ResultType, ResultType, AggValueState, StateValueHandler, false>(&state->value,
-                        state->valueState, value, 1LL);
-                }
+                // Spill vectors are output-typed; unspill accumulates into StateType.
+                SumOp<ResultType, StateType, AggValueState, StateValueHandler, false>(
+                    &state->value, state->valueState, value, 1LL);
             } else {
                 // empty group or overflow case
                 // if it is overflow we set -1
@@ -401,12 +477,20 @@ public:
     void ProcessGroupInternal(std::vector<AggregateState *> &rowStates, BaseVector *vector, const int32_t rowOffset,
         const std::shared_ptr<NullsHelper> nullMap)
     {
+#ifdef OMNI_SUBOP_ENABLED
+        if (ShouldTryAggregateV3() &&
+            TryProcessAggregateGrouped(GetAggregateV3Plans(), !inputRaw, rowStates, vector,
+                rowOffset, GetAggregateV3NullMap(nullMap), aggStateOffset,
+                GetAggregateV3SelectedBytes(), curVectorBatch, &channels)) {
+            return;
+        }
+#endif
         if (inputRaw) {
             if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
                 if (nullMap == nullptr) {
                     auto constValue = static_cast<vec::ConstVector<InRawType> *>(vector)->GetConstValue();
                     for (size_t i = 0; i < rowStates.size(); ++i) {
-                        SumSparkDecimalState::template UpdateState<InRawType, ResultType>(
+                        SumSparkDecimalState::template UpdateState<InRawType, StateType>(
                             rowStates[i] + aggStateOffset, constValue);
                     }
                 }
@@ -414,23 +498,23 @@ public:
                 auto *ptr = reinterpret_cast<InRawType *>(GetValuesFromVector<InDecimalId>(vector));
                 ptr += rowOffset;
                 if (nullMap == nullptr) {
-                    AddUseRowIndex<InRawType, SumSparkDecimalState::template UpdateState<InRawType, ResultType>>(
+                    AddUseRowIndex<InRawType, SumSparkDecimalState::template UpdateState<InRawType, StateType>>(
                         rowStates, aggStateOffset, ptr);
                 } else {
                     // Reza: can we use customize float operation similar to sumConditionalFloat
                     AddConditionalUseRowIndex<InRawType,
-                        SumSparkDecimalState::template UpdateStateWithCondition<InRawType, ResultType, false>>(
+                        SumSparkDecimalState::template UpdateStateWithCondition<InRawType, StateType, false>>(
                         rowStates, aggStateOffset, ptr, *nullMap);
                 }
             } else {
                 auto *ptr = reinterpret_cast<InRawType *>(GetValuesFromDict<InDecimalId>(vector));
                 auto *indexMap = GetIdsFromDict<InDecimalId>(vector) + rowOffset;
                 if (nullMap == nullptr) {
-                    AddDictUseRowIndex<InRawType, SumSparkDecimalState::template UpdateState<InRawType, ResultType>>(
+                    AddDictUseRowIndex<InRawType, SumSparkDecimalState::template UpdateState<InRawType, StateType>>(
                         rowStates, aggStateOffset, ptr, indexMap);
                 } else {
-                    AddDictConditionalUseRowIndex<InRawType, ResultType,
-                        SumSparkDecimalState::template UpdateStateWithCondition<InRawType, ResultType, false>>(
+                    AddDictConditionalUseRowIndex<InRawType, StateType,
+                        SumSparkDecimalState::template UpdateStateWithCondition<InRawType, StateType, false>>(
                         rowStates, aggStateOffset, ptr, *nullMap, indexMap);
                 }
             }
@@ -457,7 +541,7 @@ public:
                 }
                 if (not emptyPtr[i]) {
                     // the emptyPtr here means partial result is null
-                    SumOp<InRawType, ResultType, AggValueState, StateValueHandler>(&sumSparkDecimalState->value,
+                    SumOp<InRawType, StateType, AggValueState, StateValueHandler>(&sumSparkDecimalState->value,
                         sumSparkDecimalState->valueState, ptr[i], 1LL);
                 }
             }
@@ -470,7 +554,7 @@ public:
                 if (not (*conditionMap)[i]) {
                     if (not emptyPtr[i]) {
                         // the emptyPtr here means partial result is null
-                        SumOp<InRawType, ResultType, AggValueState, StateValueHandler>(&sumSparkDecimalState->value,
+                        SumOp<InRawType, StateType, AggValueState, StateValueHandler>(&sumSparkDecimalState->value,
                             sumSparkDecimalState->valueState, ptr[i], 1LL);
                     }
                 } else {
@@ -485,13 +569,21 @@ public:
     void ProcessSingleInternal(AggregateState *state, BaseVector *vector, const int32_t rowOffset,
         const int32_t rowCount, const std::shared_ptr<NullsHelper> nullMap)
     {
+#ifdef OMNI_SUBOP_ENABLED
+        if (ShouldTryAggregateV3() &&
+            TryProcessAggregateSingle(GetAggregateV3Plans(), !inputRaw, state, vector,
+                rowOffset, rowCount, GetAggregateV3NullMap(nullMap),
+                GetAggregateV3SelectedBytes(), curVectorBatch, &channels)) {
+            return;
+        }
+#endif
         SumSparkDecimalState *sumSparkDecimalState = SumSparkDecimalState::CastState(state);
         if (inputRaw) {
             if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
                 if (nullMap == nullptr) {
                     auto constValue = static_cast<vec::ConstVector<InRawType> *>(vector)->GetConstValue();
                     for (int32_t i = 0; i < rowCount; ++i) {
-                        SumOp<InRawType, ResultType, AggValueState, StateValueHandler>(
+                        SumOp<InRawType, StateType, AggValueState, StateValueHandler>(
                             &sumSparkDecimalState->value, sumSparkDecimalState->valueState, constValue, 1ULL);
                     }
                 }
@@ -499,25 +591,25 @@ public:
                 auto *ptr = reinterpret_cast<InRawType *>(GetValuesFromVector<InDecimalId>(vector));
                 ptr += rowOffset;
                 if (nullMap == nullptr) {
-                    Add<InRawType, ResultType, AggValueState,
-                        SumOp<InRawType, ResultType, AggValueState, StateValueHandler>>(
-                        reinterpret_cast<ResultType *>(&sumSparkDecimalState->value), sumSparkDecimalState->valueState,
+                    Add<InRawType, StateType, AggValueState,
+                        SumOp<InRawType, StateType, AggValueState, StateValueHandler>>(
+                        reinterpret_cast<StateType *>(&sumSparkDecimalState->value), sumSparkDecimalState->valueState,
                         ptr, rowCount);
                 } else {
-                    AddConditional<InRawType, ResultType, AggValueState,
-                        SumConditionalOp<InRawType, ResultType, AggValueState, StateValueHandler, false>>(
+                    AddConditional<InRawType, StateType, AggValueState,
+                        SumConditionalOp<InRawType, StateType, AggValueState, StateValueHandler, false>>(
                         &sumSparkDecimalState->value, sumSparkDecimalState->valueState, ptr, rowCount, *nullMap);
                 }
             } else {
                 auto *ptr = reinterpret_cast<InRawType *>(GetValuesFromDict<InDecimalId>(vector));
                 auto *indexMap = GetIdsFromDict<InDecimalId>(vector) + rowOffset;
                 if (nullMap == nullptr) {
-                    AddDict<InRawType, ResultType, AggValueState,
-                        SumOp<InRawType, ResultType, AggValueState, StateValueHandler>>(&sumSparkDecimalState->value,
+                    AddDict<InRawType, StateType, AggValueState,
+                        SumOp<InRawType, StateType, AggValueState, StateValueHandler>>(&sumSparkDecimalState->value,
                         sumSparkDecimalState->valueState, ptr, rowCount, indexMap);
                 } else {
-                    AddDictConditional<InRawType, ResultType, AggValueState,
-                        SumConditionalOp<InRawType, ResultType, AggValueState, StateValueHandler, false>>(
+                    AddDictConditional<InRawType, StateType, AggValueState,
+                        SumConditionalOp<InRawType, StateType, AggValueState, StateValueHandler, false>>(
                         &sumSparkDecimalState->value, sumSparkDecimalState->valueState, ptr, rowCount, *nullMap,
                         indexMap);
                 }
@@ -574,23 +666,28 @@ public:
                     sumVector->SetValue(index, (ResultType)(0));
                     emptyVector->SetValue(index, true);
                 } else {
-                    if constexpr (std::is_same_v<ResultType, Decimal128>) {
-                        Decimal128 d = Decimal128(vector->GetValue(index));
-                        sumVector->SetValue(index, d);
+                    const auto inputValue = vector->GetValue(index);
+                    int128_t value = 0;
+                    if constexpr (std::is_same_v<InRawType, Decimal128>) {
+                        value = inputValue.ToInt128();
                     } else {
-                        sumVector->SetValue(index, (ResultType)vector->GetValue(index));
+                        value = static_cast<int128_t>(inputValue);
                     }
+                    SetValToVector(sumVector, index, value);
+                    // A rejected/unrepresentable non-null input is an overflow, not EMPTY.
                     emptyVector->SetValue(index, false);
                 }
             }
         } else {
             for (int index = 0; index < rowCount; ++index) {
-                if constexpr (std::is_same_v<ResultType, Decimal128>) {
-                    Decimal128 d = Decimal128(vector->GetValue(index));
-                    sumVector->SetValue(index, d);
+                const auto inputValue = vector->GetValue(index);
+                int128_t value = 0;
+                if constexpr (std::is_same_v<InRawType, Decimal128>) {
+                    value = inputValue.ToInt128();
                 } else {
-                    sumVector->SetValue(index, (ResultType)vector->GetValue(index));
+                    value = static_cast<int128_t>(inputValue);
                 }
+                SetValToVector(sumVector, index, value);
             }
             bool *valueAddr = reinterpret_cast<bool *>(GetValuesFromVector<OMNI_BOOLEAN>(emptyVector));
             std::fill_n(valueAddr, rowCount, false);
@@ -609,10 +706,29 @@ private:
         vector->SetNull(index);
     }
 
+    bool IsRepresentableInOutput(int128_t value) const
+    {
+        const auto precision = static_cast<DecimalDataType *>(
+            outputTypes.GetType(0).get())->GetPrecision();
+        if (Decimal128Wrapper(Decimal128(value)).IsOverflow(precision) !=
+            OpStatus::SUCCESS) {
+            return false;
+        }
+        if constexpr (!std::is_same_v<ResultType, Decimal128>) {
+            return value >= std::numeric_limits<int64_t>::min() &&
+                value <= std::numeric_limits<int64_t>::max();
+        }
+        return true;
+    }
+
     // Set decimal value to output vector in Extract function. The outputType is either OMNI_DECIMAL64 or
     // OMNI_DECIMAL128.
     void SetValToVector(BaseVector *vector, int32_t rowIndex, int128_t &deciVal)
     {
+        if (!IsRepresentableInOutput(deciVal)) {
+            SetNullOrThrowException(vector, rowIndex);
+            return;
+        }
         if constexpr (std::is_same_v<ResultType, Decimal128>) {
             Decimal128 decimal128Val(deciVal);
             static_cast<Vector<Decimal128> *>(vector)->SetValue(rowIndex, decimal128Val);

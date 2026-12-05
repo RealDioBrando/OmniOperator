@@ -97,6 +97,23 @@ else
 fi
 echo "-- Exclude Batch Functions"
 OPTIONS+=" -DEXCLUDE_BATCH_FUNCTIONS=ON"
+if [ "${OMNI_SUBOP_ENABLE_AGGREGATE_V3}" = "ON" ]; then
+  OMNI_SUBOP_ENABLED=ON
+fi
+if [ "${OMNI_SUBOP_ENABLED}" = "ON" ]; then
+  if [ -z "${OMNI_SUBOP_ROOT}" ]; then
+    echo "ERROR: OmniSubOperator opt-in requires OMNI_SUBOP_ROOT=<install prefix>" >&2
+    exit 1
+  fi
+  if [ ! -f "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so" ] && [ ! -f "${OMNI_SUBOP_ROOT}/lib64/libomni_subop.so" ]; then
+    echo "ERROR: ${OMNI_SUBOP_ROOT}/lib/libomni_subop.so or lib64/libomni_subop.so not found" >&2
+    exit 1
+  fi
+  OPTIONS+=" -DOMNI_SUBOP_ENABLED=ON -DOMNI_SUBOP_ROOT=${OMNI_SUBOP_ROOT}"
+fi
+if [ "${OMNI_SUBOP_TEST_HOOKS}" = "ON" ]; then
+  OPTIONS+=" -DOMNI_SUBOP_TEST_HOOKS=ON"
+fi
 print_gcc_lib
 
 # need to delete the CMakeCache.txt to refresh the options
@@ -106,6 +123,13 @@ cmake --build $CWD/build --clean-first $TARGETS -j $(test -z "${OMNI_COMPILER_TH
 # install requires root privilege
 cmake --install $CWD/build
 
+if [ "${OMNI_SUBOP_ENABLED}" = "ON" ]; then
+  if [ -f "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so" ]; then
+    \cp -f "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so" "${OMNI_HOME}/lib/"
+  else
+    \cp -f "${OMNI_SUBOP_ROOT}/lib64/libomni_subop.so" "${OMNI_HOME}/lib/"
+  fi
+fi
 OMNI_BUILD_INFO="$OMNI_HOME/lib/omni-build-info.properties"
 {
   printf 'omni_branch=%s\n' "$(git -C "$SOURCE_DIR" rev-parse --abbrev-ref HEAD)"

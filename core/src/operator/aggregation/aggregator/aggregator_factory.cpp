@@ -650,6 +650,29 @@ std::unique_ptr<Aggregator> CreateAggregatorHelper(const DataTypes &inputTypes, 
     }
 }
 
+std::unique_ptr<Aggregator> SumAggregatorFactory::CreateAggregator(
+    const DataTypes &inputTypes, const DataTypes &outputTypes,
+    std::vector<int32_t> &channels, bool inputRaw, bool outputPartial,
+    bool isOverflowAsNull)
+{
+    const auto inputId = inputTypes.GetType(0)->GetId();
+    const auto outputId = outputTypes.GetType(0)->GetId();
+    const bool supportedI64 = inputId == OMNI_LONG && outputId == OMNI_LONG;
+    const bool supportedDecimal =
+        (inputId == OMNI_DECIMAL64 || inputId == OMNI_DECIMAL128) &&
+        (outputId == OMNI_DECIMAL64 || outputId == OMNI_DECIMAL128);
+    const bool enabled = ConfigUtil::IsOmniSubOpAggregateV3Enabled() &&
+        ((supportedI64 && ConfigUtil::IsOmniSubOpSumI64V3Enabled()) ||
+         (supportedDecimal && ConfigUtil::IsOmniSubOpDecimalSumV3Enabled()));
+    if (enabled) {
+        return SumSparkAggregatorFactory().CreateAggregator(inputTypes,
+            outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
+    }
+    return TypedAggregatorFactory<SumAggregator>::CreateAggregator(
+        inputTypes, outputTypes, channels, inputRaw, outputPartial,
+        isOverflowAsNull);
+}
+
 std::unique_ptr<Aggregator> SumSparkAggregatorFactory::CreateAggregator(const DataTypes &inputTypes,
     const DataTypes &outputTypes, std::vector<int32_t> &channels, bool inputRaw, bool outputPartial,
     bool isOverflowAsNull)
@@ -683,15 +706,23 @@ std::unique_ptr<Aggregator> SumSparkAggregatorFactory::CreateAggregator(const Da
         case OMNI_DECIMAL64: {
             auto outputTypeId = outputTypes.GetIds()[0];
             if (outputTypeId == OMNI_DECIMAL64) {
-                return std::make_unique<SumSparkDecimalAggregator<OMNI_DECIMAL64, OMNI_DECIMAL64>>(inputTypes,
-                    outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
-            } else {
-                return std::make_unique<SumSparkDecimalAggregator<OMNI_DECIMAL64, OMNI_DECIMAL128>>(inputTypes,
+                return std::make_unique<SumSparkDecimalAggregator<
+                    OMNI_DECIMAL64, OMNI_DECIMAL64, OMNI_DECIMAL64>>(inputTypes,
                     outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
             }
+            return std::make_unique<SumSparkDecimalAggregator<
+                OMNI_DECIMAL64, OMNI_DECIMAL128, OMNI_DECIMAL128>>(inputTypes,
+                outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
         }
         case OMNI_DECIMAL128: {
-            return std::make_unique<SumSparkDecimalAggregator<OMNI_DECIMAL128, OMNI_DECIMAL128>>(inputTypes,
+            auto outputTypeId = outputTypes.GetIds()[0];
+            if (outputTypeId == OMNI_DECIMAL64) {
+                return std::make_unique<SumSparkDecimalAggregator<
+                    OMNI_DECIMAL128, OMNI_DECIMAL64, OMNI_DECIMAL128>>(inputTypes,
+                    outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
+            }
+            return std::make_unique<SumSparkDecimalAggregator<
+                OMNI_DECIMAL128, OMNI_DECIMAL128, OMNI_DECIMAL128>>(inputTypes,
                 outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
         }
         default: {
@@ -736,15 +767,23 @@ std::unique_ptr<Aggregator> TrySumSparkAggregatorFactory::CreateAggregator(const
         case OMNI_DECIMAL64: {
             auto outputTypeId = outputTypes.GetIds()[0];
             if (outputTypeId == OMNI_DECIMAL64) {
-                return std::make_unique<SumSparkDecimalAggregator<OMNI_DECIMAL64, OMNI_DECIMAL64>>(inputTypes,
-                    outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
-            } else {
-                return std::make_unique<SumSparkDecimalAggregator<OMNI_DECIMAL64, OMNI_DECIMAL128>>(inputTypes,
+                return std::make_unique<SumSparkDecimalAggregator<
+                    OMNI_DECIMAL64, OMNI_DECIMAL64, OMNI_DECIMAL64>>(inputTypes,
                     outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
             }
+            return std::make_unique<SumSparkDecimalAggregator<
+                OMNI_DECIMAL64, OMNI_DECIMAL128, OMNI_DECIMAL128>>(inputTypes,
+                outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
         }
         case OMNI_DECIMAL128: {
-            return std::make_unique<SumSparkDecimalAggregator<OMNI_DECIMAL128, OMNI_DECIMAL128>>(inputTypes,
+            auto outputTypeId = outputTypes.GetIds()[0];
+            if (outputTypeId == OMNI_DECIMAL64) {
+                return std::make_unique<SumSparkDecimalAggregator<
+                    OMNI_DECIMAL128, OMNI_DECIMAL64, OMNI_DECIMAL128>>(inputTypes,
+                    outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
+            }
+            return std::make_unique<SumSparkDecimalAggregator<
+                OMNI_DECIMAL128, OMNI_DECIMAL128, OMNI_DECIMAL128>>(inputTypes,
                 outputTypes, channels, inputRaw, outputPartial, isOverflowAsNull);
         }
         default: {

@@ -4,6 +4,7 @@
  */
 
 #include "count_column_aggregator.h"
+#include "omni_subop_aggregate_v3.h"
 
 namespace omniruntime {
 namespace op {
@@ -22,6 +23,13 @@ template <DataTypeId IN_ID, DataTypeId OUT_ID>
 void CountColumnAggregator<IN_ID, OUT_ID>::ExtractValues(const AggregateState *state,
     std::vector<BaseVector *> &vectors, int32_t rowIndex)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (ShouldTryAggregateV3() &&
+        TryExtractAggregateI64(GetAggregateV3Plans(), true, state, nullptr, vectors,
+            rowIndex, 1, aggStateOffset)) {
+        return;
+    }
+#endif
     const CountState *countState = CountState::ConstCastState(state + aggStateOffset);
     static_cast<Vector<int64_t> *>(vectors[0])->SetValue(rowIndex, countState->count);
 }
@@ -30,6 +38,13 @@ template <DataTypeId IN_ID, DataTypeId OUT_ID>
 void CountColumnAggregator<IN_ID, OUT_ID>::ExtractValuesBatch(std::vector<AggregateState *> &groupStates,
     std::vector<BaseVector *> &vectors, int32_t rowOffset, int32_t rowCount)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (ShouldTryAggregateV3() &&
+        TryExtractAggregateI64(GetAggregateV3Plans(), false, nullptr, &groupStates, vectors,
+            rowOffset, rowCount, aggStateOffset)) {
+        return;
+    }
+#endif
     auto countVec = static_cast<Vector<int64_t> *>(vectors[0]);
     for (int32_t rowIndex = 0; rowIndex < rowCount; rowIndex++) {
         auto *countState = CountState::CastState(groupStates[rowIndex] + aggStateOffset);
@@ -55,6 +70,14 @@ template <bool RAW_IN>
 void CountColumnAggregator<IN_ID, OUT_ID>::ProcessSingleInternalFunction(AggregateState *state, BaseVector *vector,
     const int32_t rowOffset, const int32_t rowCount, const std::shared_ptr<NullsHelper> nullMap)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (ShouldTryAggregateV3() &&
+        TryProcessAggregateSingle(GetAggregateV3Plans(), !RAW_IN, state, vector,
+            rowOffset, rowCount, GetAggregateV3NullMap(nullMap),
+            GetAggregateV3SelectedBytes(), curVectorBatch, &channels)) {
+        return;
+    }
+#endif
     auto *countState = CountState::CastState(state);
     if constexpr (RAW_IN) {
         if (nullMap == nullptr) {
@@ -127,6 +150,14 @@ VECTORIZE_LOOP void CountColumnAggregator<IN_ID, OUT_ID>::ProcessGroupInternalFu
     std::vector<AggregateState *> &rowStates, BaseVector *vector, const int32_t rowOffset,
     const std::shared_ptr<NullsHelper> nullMap)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (ShouldTryAggregateV3() &&
+        TryProcessAggregateGrouped(GetAggregateV3Plans(), !RAW_IN, rowStates, vector,
+            rowOffset, GetAggregateV3NullMap(nullMap), aggStateOffset,
+            GetAggregateV3SelectedBytes(), curVectorBatch, &channels)) {
+        return;
+    }
+#endif
     if constexpr (RAW_IN) {
         ProcessGroupInternalFunctionForRawInput(rowStates, nullMap);
     } else {

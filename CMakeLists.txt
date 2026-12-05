@@ -159,6 +159,75 @@ include_directories(SYSTEM core/src)
 include_directories(SYSTEM core)
 include_directories(${CMAKE_INSTALL_PREFIX}/lib/APL/include)
 
+option(OMNI_SUBOP_ENABLED "Enable opt-in OmniSubOperator aggregate v3 integration" OFF)
+option(OMNI_SUBOP_ENABLE_AGGREGATE_V3 "Matrix-compatible alias for OMNI_SUBOP_ENABLED" OFF)
+option(OMNI_SUBOP_TEST_HOOKS "Enable test-only aggregate v3 status/ABI injection hooks" OFF)
+if(OMNI_SUBOP_ENABLE_AGGREGATE_V3)
+    set(OMNI_SUBOP_ENABLED ON CACHE BOOL "Enable OmniSubOperator aggregate v3 integration" FORCE)
+endif()
+set(
+  OMNI_SUBOP_ROOT
+  ""
+  CACHE PATH
+  "OmniSubOperator install prefix containing lib/libomni_subop.so and include/")
+if(OMNI_SUBOP_ENABLED)
+    if(NOT OMNI_SUBOP_ROOT)
+        message(FATAL_ERROR
+          "OMNI_SUBOP_ENABLED=ON requires -DOMNI_SUBOP_ROOT=<install prefix>")
+    endif()
+    if(EXISTS "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so")
+        set(OMNI_SUBOP_LIBRARY "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so")
+    elseif(EXISTS "${OMNI_SUBOP_ROOT}/lib64/libomni_subop.so")
+        set(OMNI_SUBOP_LIBRARY "${OMNI_SUBOP_ROOT}/lib64/libomni_subop.so")
+    else()
+        message(FATAL_ERROR
+          "${OMNI_SUBOP_ROOT}/lib/libomni_subop.so or lib64/libomni_subop.so not found")
+    endif()
+    foreach(required_header
+        "${OMNI_SUBOP_ROOT}/include/omni_subop/aggregate/aggregate_v3.h"
+        "${OMNI_SUBOP_ROOT}/include/omni_subop/aggregate/aggregate_v3_provider.h")
+        if(NOT EXISTS "${required_header}")
+            message(FATAL_ERROR "OMNI_SUBOP_ROOT is missing ${required_header}")
+        endif()
+    endforeach()
+    find_program(OMNI_SUBOP_NM_EXECUTABLE nm)
+    find_program(OMNI_SUBOP_READELF_EXECUTABLE readelf)
+    if(NOT OMNI_SUBOP_NM_EXECUTABLE OR NOT OMNI_SUBOP_READELF_EXECUTABLE)
+        message(FATAL_ERROR "OMNI_SUBOP_ENABLED=ON requires nm and readelf")
+    endif()
+    execute_process(
+        COMMAND "${OMNI_SUBOP_NM_EXECUTABLE}" -D --defined-only "${OMNI_SUBOP_LIBRARY}"
+        RESULT_VARIABLE OMNI_SUBOP_NM_STATUS
+        OUTPUT_VARIABLE OMNI_SUBOP_SYMBOLS
+        ERROR_VARIABLE OMNI_SUBOP_NM_ERROR)
+    if(NOT OMNI_SUBOP_NM_STATUS EQUAL 0)
+        message(FATAL_ERROR "Unable to inspect ${OMNI_SUBOP_LIBRARY}: ${OMNI_SUBOP_NM_ERROR}")
+    endif()
+    foreach(required_symbol
+        omni_subop_aggregate_abi_version_v3
+        omni_subop_aggregate_provider_abi_version_v3
+        omni_subop_aggregate_provider_open_v3
+        omni_subop_aggregate_plan_release_v3)
+        if(NOT OMNI_SUBOP_SYMBOLS MATCHES "${required_symbol}")
+            message(FATAL_ERROR "${OMNI_SUBOP_LIBRARY} is missing ${required_symbol}")
+        endif()
+    endforeach()
+    execute_process(
+        COMMAND "${OMNI_SUBOP_READELF_EXECUTABLE}" -d "${OMNI_SUBOP_LIBRARY}"
+        RESULT_VARIABLE OMNI_SUBOP_READELF_STATUS
+        OUTPUT_VARIABLE OMNI_SUBOP_DYNAMIC
+        ERROR_VARIABLE OMNI_SUBOP_READELF_ERROR)
+    if(NOT OMNI_SUBOP_READELF_STATUS EQUAL 0 OR
+       NOT OMNI_SUBOP_DYNAMIC MATCHES "SONAME.*libomni_subop.so.3")
+        message(FATAL_ERROR "${OMNI_SUBOP_LIBRARY} does not provide the expected libomni_subop.so.3 SONAME: ${OMNI_SUBOP_READELF_ERROR}")
+    endif()
+    add_library(omni_subop SHARED IMPORTED GLOBAL)
+    set_target_properties(
+      omni_subop
+      PROPERTIES
+        IMPORTED_LOCATION "${OMNI_SUBOP_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${OMNI_SUBOP_ROOT}/include")
+endif()
 # compile library
 add_subdirectory(core)
 

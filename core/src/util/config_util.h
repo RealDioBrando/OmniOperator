@@ -6,6 +6,7 @@
 #ifndef OMNI_RUNTIME_CONFIG_UTIL_H
 #define OMNI_RUNTIME_CONFIG_UTIL_H
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include "policy.h"
@@ -63,6 +64,33 @@ public:
     static SupportDecimalPrecisionImprovementRule GetSupportDecimalPrecisionImprovementRule();
 
     static Policy *GetPolicy();
+
+    /*
+     * Aggregate SubOp v3 runtime contract. Defaults remain OFF. Boolean gate
+     * strings are strict: only lowercase "true" and "false" are accepted;
+     * invalid values are configuration errors and must not silently mean false.
+     */
+    static bool IsOmniSubOpAggregateV3Enabled();
+    static bool IsOmniSubOpSumI64V3Enabled();
+    static bool IsOmniSubOpCountV3Enabled();
+    static bool IsOmniSubOpMinMaxI64V3Enabled();
+    static bool IsOmniSubOpDecimalSumV3Enabled();
+    static int32_t GetOmniSubOpV3BackendPolicy();
+    static bool IsOmniSubOpV3MetricsEnabled();
+    static int32_t GetOmniSubOpSumOverflowPolicy();
+    static int32_t GetOmniSubOpDecimalOverflowPolicy();
+
+    static void SetOmniSubOpAggregateV3Enabled(bool enabled);
+    static void SetOmniSubOpSumI64V3Enabled(bool enabled);
+    static void SetOmniSubOpCountV3Enabled(bool enabled);
+    static void SetOmniSubOpMinMaxI64V3Enabled(bool enabled);
+    static void SetOmniSubOpDecimalSumV3Enabled(bool enabled);
+    static void SetOmniSubOpV3BackendPolicy(int32_t backend);
+    static void SetOmniSubOpV3MetricsEnabled(bool enabled);
+    static void SetOmniSubOpSumCheckedPolicy(bool checked);
+    static void SetConfigPropertyForTest(
+        const std::string &key, const std::string &value);
+    static void ResetOmniSubOpPolicyConfigForTest();
 
     // for test
     static void SetEnableBatchExprEvaluate(bool isEnable);

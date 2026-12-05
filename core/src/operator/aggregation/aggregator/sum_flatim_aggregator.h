@@ -9,6 +9,9 @@
 #include "aggregator.h"
 #include "simd/func/reduce.h"
 #include "sum_int64_sve_hash_agg.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "omni_subop_aggregate_v3.h"
+#endif
 
 namespace omniruntime {
 namespace op {
@@ -120,6 +123,14 @@ public:
     void ProcessGroupInternal(std::vector<AggregateState *> &rowStates, BaseVector *vector, const int32_t rowOffset,
         const std::shared_ptr<NullsHelper> nullMap)
     {
+#ifdef OMNI_SUBOP_ENABLED
+        if (ShouldTryAggregateV3() &&
+            TryProcessAggregateGrouped(GetAggregateV3Plans(), !inputRaw, rowStates, vector,
+                rowOffset, GetAggregateV3NullMap(nullMap), aggStateOffset,
+                GetAggregateV3SelectedBytes(), curVectorBatch, &channels)) {
+            return;
+        }
+#endif
         if (inputRaw) {
             if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
                 auto constValue = static_cast<vec::ConstVector<InType> *>(vector)->GetConstValue();
@@ -224,6 +235,14 @@ public:
     void ProcessSingleInternal(AggregateState *state, BaseVector *vector, const int32_t rowOffset,
         const int32_t rowCount, const std::shared_ptr<NullsHelper> nullMap)
     {
+#ifdef OMNI_SUBOP_ENABLED
+        if (ShouldTryAggregateV3() &&
+            TryProcessAggregateSingle(GetAggregateV3Plans(), !inputRaw, state, vector,
+                rowOffset, rowCount, GetAggregateV3NullMap(nullMap),
+                GetAggregateV3SelectedBytes(), curVectorBatch, &channels)) {
+            return;
+        }
+#endif
         SumFlatState *sumFlatState = SumFlatState::CastState(state);
         if (inputRaw) {
             if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
@@ -332,6 +351,13 @@ public:
 
     void ExtractValues(const AggregateState *state, std::vector<BaseVector *> &vectors, int32_t rowIndex) override
     {
+#ifdef OMNI_SUBOP_ENABLED
+        if (ShouldTryAggregateV3() &&
+            TryExtractAggregateI64(GetAggregateV3Plans(), true, state, nullptr, vectors,
+                rowIndex, 1, aggStateOffset)) {
+            return;
+        }
+#endif
         auto v = static_cast<Vector<ResultType> *>(vectors[0]);
         const SumFlatState *sumFlatState = SumFlatState::ConstCastState(state + aggStateOffset);
 
@@ -349,6 +375,13 @@ public:
     void ExtractValuesBatch(std::vector<AggregateState *> &groupStates, std::vector<BaseVector *> &vectors,
         int32_t rowOffset, int32_t rowCount) override
     {
+#ifdef OMNI_SUBOP_ENABLED
+        if (ShouldTryAggregateV3() &&
+            TryExtractAggregateI64(GetAggregateV3Plans(), false, nullptr, &groupStates, vectors,
+                rowOffset, rowCount, aggStateOffset)) {
+            return;
+        }
+#endif
         auto v = static_cast<Vector<ResultType> *>(vectors[0]);
         for (int32_t rowIndex = 0; rowIndex < rowCount; rowIndex++) {
             SumFlatState *sumFlatState = SumFlatState::CastState(groupStates[rowIndex] + aggStateOffset);

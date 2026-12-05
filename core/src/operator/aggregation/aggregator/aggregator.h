@@ -282,6 +282,18 @@ public:
 
     virtual size_t GetStateSize() = 0;
 
+    virtual bool RequiresAggregateV3StateAlignment() const
+    {
+        return false;
+    }
+
+    // Alignment affects only inter-aggregator placement. State payload size and
+    // mixed-state serialization remain aggregator-owned and unchanged.
+    virtual size_t GetStateAlignment() const
+    {
+        return RequiresAggregateV3StateAlignment() ? alignof(int64_t) : 1;
+    }
+
     // Mixed row transport contract. Aggregators own the binary format of their
     // partial state; HashAgg only concatenates these payloads and asks the
     // aggregator to merge them on the final side.

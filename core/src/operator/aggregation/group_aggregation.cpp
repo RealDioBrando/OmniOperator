@@ -12,6 +12,10 @@
 #include "util/type_util.h"
 #include "util/debug.h"
 #include "operator/aggregation/aggregator/aggregator_factory.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "operator/aggregation/aggregator/omni_subop_aggregate_v3.h"
+#include "operator/aggregation/aggregator/typed_aggregator.h"
+#endif
 #include "operator/aggregation/aggregator/state_flag_operation.h"
 #include "type/data_type.h"
 #include "vector/unsafe_vector.h"
@@ -293,6 +297,13 @@ Operator *HashAggregationOperatorFactory::CreateOperator()
             throw OmniException("OPERATOR_RUNTIME_ERROR", "Unable to create aggregator " + std::to_string(i) + " / " +
                 std::to_string(this->aggregatorFactories.size()));
         }
+        #ifdef OMNI_SUBOP_ENABLED
+        if (aggregator->IsTypedAggregator()) {
+            static_cast<TypedAggregator *>(aggregator.get())->SetAggregateV3Plans(
+                TryCreateAggregateV3Plans(static_cast<FunctionType>(aggregateType), *inputTypes, *outputTypes,
+                    inputRaws[i], outputPartials[i], isOverflowAsNull));
+        }
+#endif
         aggregator->SetStatisticalAggregate(isStatisticalAggregate);
         aggs.push_back(std::move(aggregator));
     }
@@ -4049,8 +4060,14 @@ void HashAggregationOperator::CalcAndSetStatesSize()
 {
     totalAggStatesSize = 0;
     for (auto &agg: aggregators) {
+        const size_t alignment = agg->GetStateAlignment();
+        const size_t alignedOffset = (static_cast<size_t>(totalAggStatesSize) + alignment - 1) /
+            alignment * alignment;
+        totalAggStatesSize = static_cast<int32_t>(alignedOffset);
         agg->SetStateOffset(totalAggStatesSize);
-        totalAggStatesSize += agg->GetStateSize();
+        const size_t stateBytes = agg->GetStateSize();
+        const size_t alignedBytes = (stateBytes + alignment - 1) / alignment * alignment;
+        totalAggStatesSize += static_cast<int32_t>(alignedBytes);
     }
 }
 

@@ -3,6 +3,10 @@
  * Description: Aggregation Source File
  */
 #include "non_group_aggregation.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "operator/aggregation/aggregator/omni_subop_aggregate_v3.h"
+#include "operator/aggregation/aggregator/typed_aggregator.h"
+#endif
 #include "vector/vector_common.h"
 #include "operator/status.h"
 #include "util/type_util.h"
@@ -67,6 +71,13 @@ Operator *AggregationOperatorFactory::CreateOperator()
             throw OmniException("OPERATOR_RUNTIME_ERROR", "Unable to create aggregator " + std::to_string(i) + " / " +
                 std::to_string(this->aggregatorFactories.size()));
         }
+        #ifdef OMNI_SUBOP_ENABLED
+        if (aggregator->IsTypedAggregator()) {
+            static_cast<TypedAggregator *>(aggregator.get())->SetAggregateV3Plans(
+                TryCreateAggregateV3Plans(static_cast<FunctionType>(aggregateType), *inputTypes, *outputTypes,
+                    inputRaws[i], outputPartials[i], isOverflowAsNull));
+        }
+#endif
         aggregator->SetStatisticalAggregate(isStatisticalAggregate);
         aggs.push_back(std::move(aggregator));
     }

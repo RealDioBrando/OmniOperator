@@ -34,6 +34,22 @@ SIMD_ALWAYS_INLINE void SumOp(MID *res, FLAG &flag, const IN &in, const int64_t 
                 flag = FLAG_HADNLER::Overflowed();
             }
         }
+    } else if constexpr (std::is_same_v<IN, Decimal128> &&
+        std::is_integral_v<MID>) {
+        if (FLAG_HADNLER::IsValid(flag)) {
+            const int128_t wide = in.ToInt128();
+            if (wide < std::numeric_limits<int64_t>::min() ||
+                wide > std::numeric_limits<int64_t>::max()) {
+                flag = FLAG_HADNLER::Overflowed();
+            } else {
+                const int64_t value = static_cast<int64_t>(wide);
+                if (__builtin_add_overflow(*res, value, res)) {
+                    flag = FLAG_HADNLER::Overflowed();
+                } else {
+                    FLAG_HADNLER::Update(flag, cnt);
+                }
+            }
+        }
     } else if constexpr (std::is_same_v<IN, int64_t>) {
         if (FLAG_HADNLER::IsValid(flag)) {
             if constexpr (std::is_same_v<MID, double> || std::is_same_v<MID, float>) {
@@ -64,7 +80,8 @@ template <typename IN, typename MID, typename FLAG, typename FLAG_HADNLER, bool 
 SIMD_ALWAYS_INLINE void SumConditionalOp(MID *res, FLAG &flag, const IN &in, const int64_t cnt,
     const uint8_t &condition)
 {
-    if constexpr (std::is_same_v<MID, Decimal128> || std::is_same_v<IN, int64_t> || std::is_floating_point_v<IN>) {
+    if constexpr (std::is_same_v<MID, Decimal128> || std::is_same_v<IN, Decimal128> ||
+        std::is_same_v<IN, int64_t> || std::is_floating_point_v<IN>) {
         if (condition == addIf) {
             SumOp<IN, MID, FLAG, FLAG_HADNLER, CareOverFlow>(res, flag, in, cnt);
         }

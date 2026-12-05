@@ -4,6 +4,7 @@
  */
 
 #include "min_aggregator.h"
+#include "omni_subop_aggregate_v3.h"
 #include "simd/func/reduce.h"
 
 namespace omniruntime {
@@ -12,6 +13,13 @@ template <DataTypeId IN_ID, DataTypeId OUT_ID>
 void MinAggregator<IN_ID, OUT_ID>::ExtractValues(const AggregateState *state, std::vector<BaseVector *> &vectors,
     int32_t rowIndex)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (ShouldTryAggregateV3() &&
+        TryExtractAggregateI64(GetAggregateV3Plans(), true, state, nullptr, vectors,
+            rowIndex, 1, aggStateOffset)) {
+        return;
+    }
+#endif
     auto *minState = MinState::ConstCastState(state + aggStateOffset);
     auto v = static_cast<OutVector *>(vectors[0]);
     if (minState->IsEmpty()) {
@@ -31,6 +39,13 @@ template <DataTypeId IN_ID, DataTypeId OUT_ID>
 void MinAggregator<IN_ID, OUT_ID>::ExtractValuesBatch(std::vector<AggregateState *> &groupStates,
     std::vector<BaseVector *> &vectors, int32_t rowOffset, int32_t rowCount)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (ShouldTryAggregateV3() &&
+        TryExtractAggregateI64(GetAggregateV3Plans(), false, nullptr, &groupStates, vectors,
+            rowOffset, rowCount, aggStateOffset)) {
+        return;
+    }
+#endif
     auto v = static_cast<OutVector *>(vectors[0]);
     for (int32_t rowIndex = 0; rowIndex < rowCount; rowIndex++) {
         auto *state = MinState::CastState(groupStates[rowIndex] + aggStateOffset);
@@ -100,6 +115,14 @@ template <DataTypeId IN_ID, DataTypeId OUT_ID>
 void MinAggregator<IN_ID, OUT_ID>::ProcessSingleInternal(AggregateState *state, BaseVector *vector,
     const int32_t rowOffset, const int32_t rowCount, const std::shared_ptr<NullsHelper> nullMap)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (ShouldTryAggregateV3() &&
+        TryProcessAggregateSingle(GetAggregateV3Plans(), !inputRaw, state, vector,
+            rowOffset, rowCount, GetAggregateV3NullMap(nullMap),
+            GetAggregateV3SelectedBytes(), curVectorBatch, &channels)) {
+        return;
+    }
+#endif
     auto *minState = MinState::CastState(state);
     if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
         if (nullMap == nullptr) {
@@ -157,6 +180,14 @@ template <DataTypeId IN_ID, DataTypeId OUT_ID>
 void MinAggregator<IN_ID, OUT_ID>::ProcessGroupInternal(std::vector<AggregateState *> &rowStates, BaseVector *vector,
     const int32_t rowOffset, const std::shared_ptr<NullsHelper> nullMap)
 {
+#ifdef OMNI_SUBOP_ENABLED
+    if (ShouldTryAggregateV3() &&
+        TryProcessAggregateGrouped(GetAggregateV3Plans(), !inputRaw, rowStates, vector,
+            rowOffset, GetAggregateV3NullMap(nullMap), aggStateOffset,
+            GetAggregateV3SelectedBytes(), curVectorBatch, &channels)) {
+        return;
+    }
+#endif
     if (vector->GetEncoding() == vec::OMNI_ENCODING_CONST) {
         if (nullMap == nullptr) {
             auto constValue = static_cast<vec::ConstVector<InType> *>(vector)->GetConstValue();

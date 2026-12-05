@@ -49,8 +49,14 @@ private:
     {
         totalAggStatesSize = 0;
         for (auto &agg : aggregators) {
+            const size_t alignment = agg->GetStateAlignment();
+            const size_t alignedOffset = (static_cast<size_t>(totalAggStatesSize) + alignment - 1) /
+                alignment * alignment;
+            totalAggStatesSize = static_cast<int32_t>(alignedOffset);
             agg->SetStateOffset(totalAggStatesSize);
-            totalAggStatesSize += agg->GetStateSize();
+            const size_t stateBytes = agg->GetStateSize();
+            const size_t alignedBytes = (stateBytes + alignment - 1) / alignment * alignment;
+            totalAggStatesSize += static_cast<int32_t>(alignedBytes);
         }
         aggsStates = std::make_unique<AggregateState[]>(totalAggStatesSize);
     }

@@ -7,8 +7,105 @@
 #include <fstream>
 #include <functional>
 #include "config_util.h"
+#include "util/omni_exception.h"
 
 inline std::map<std::string, std::string> ConfigUtil::configMap;
+
+namespace {
+struct OmniSubOpV3Settings {
+    bool aggregateEnabled = false;
+    bool sumI64Enabled = false;
+    bool countEnabled = false;
+    bool minMaxI64Enabled = false;
+    bool decimalSumEnabled = false;
+    bool metricsEnabled = false;
+    int32_t backendPolicy = 0;
+    /* -2 unset, 0 wrap/wrap_track, 1 checked/strict_null, -1 invalid. */
+    int32_t sumOverflowPolicy = -2;
+    int32_t decimalOverflowPolicy = -2;
+};
+
+OmniSubOpV3Settings &OmniSubOpV3SettingsInstance()
+{
+    static OmniSubOpV3Settings settings;
+    return settings;
+}
+
+bool IsOmniSubOpBooleanProperty(const std::string &key)
+{
+    return key == "omni_subop.aggregate.enabled" ||
+        key == "omni_subop.sum_i64.enabled" ||
+        key == "omni_subop.count.enabled" ||
+        key == "omni_subop.min_max_i64.enabled" ||
+        key == "omni_subop.decimal_sum.enabled" ||
+        key == "omni_subop.metrics.enabled";
+}
+
+/*
+ * OmniSubOp gates are fail-closed. Only the exact lowercase spellings
+ * "true" and "false" are valid. In particular, malformed values must not be
+ * converted to false because that could silently select the native path even
+ * when checked SUM or strict-null decimal policy requires v3.
+ */
+void ParseOmniSubOpBooleanProperty(
+    const std::string &key, const std::string &value, bool &parsed)
+{
+    if (value == "true") {
+        parsed = true;
+        return;
+    }
+    if (value == "false") {
+        parsed = false;
+        return;
+    }
+    throw omniruntime::exception::OmniException("OMNI_SUBOP_CONFIG_ERROR",
+        "Invalid Boolean value '" + value + "' for " + key +
+            "; expected lowercase 'true' or 'false'");
+}
+
+void ApplyOmniSubOpBooleanProperty(
+    const std::string &key, const std::string &value)
+{
+    bool parsed = false;
+    ParseOmniSubOpBooleanProperty(key, value, parsed);
+    auto &settings = OmniSubOpV3SettingsInstance();
+    if (key == "omni_subop.aggregate.enabled") {
+        settings.aggregateEnabled = parsed;
+    } else if (key == "omni_subop.sum_i64.enabled") {
+        settings.sumI64Enabled = parsed;
+    } else if (key == "omni_subop.count.enabled") {
+        settings.countEnabled = parsed;
+    } else if (key == "omni_subop.min_max_i64.enabled") {
+        settings.minMaxI64Enabled = parsed;
+    } else if (key == "omni_subop.decimal_sum.enabled") {
+        settings.decimalSumEnabled = parsed;
+    } else if (key == "omni_subop.metrics.enabled") {
+        settings.metricsEnabled = parsed;
+    }
+}
+
+void ApplyOmniSubOpPolicyProperty(const std::string &key, const std::string &value)
+{
+    auto &settings = OmniSubOpV3SettingsInstance();
+    if (key == "omni_subop.sum_i64.overflow_policy") {
+        if (value == "wrap") {
+            settings.sumOverflowPolicy = 0;
+        } else if (value == "checked") {
+            settings.sumOverflowPolicy = 1;
+        } else {
+            settings.sumOverflowPolicy = -1;
+        }
+    } else if (key == "omni_subop.decimal_sum.overflow_policy") {
+        if (value == "wrap_track") {
+            settings.decimalOverflowPolicy = 0;
+        } else if (value == "strict_null") {
+            settings.decimalOverflowPolicy = 1;
+        } else {
+            settings.decimalOverflowPolicy = -1;
+        }
+    }
+}
+}
 
 static void Trim(std::string &value)
 {
@@ -99,6 +196,49 @@ void ConfigUtil::SetProperties(Properties &tmpProperties)
     bool isEnableBatchExprEvaluate = false;
     GetProperty<bool>("enableBatchExprEvaluate", isEnableBatchExprEvaluate);
     tmpProperties.SetEnableBatchExprEvaluate(isEnableBatchExprEvaluate);
+
+    const char *const booleanKeys[] = {
+        "omni_subop.aggregate.enabled",
+        "omni_subop.sum_i64.enabled",
+        "omni_subop.count.enabled",
+        "omni_subop.min_max_i64.enabled",
+        "omni_subop.decimal_sum.enabled",
+        "omni_subop.metrics.enabled"};
+    for (const char *key : booleanKeys) {
+        const auto iter = configMap.find(key);
+        if (iter != configMap.end()) {
+            ApplyOmniSubOpBooleanProperty(key, iter->second);
+        }
+    }
+    std::string overflowPolicy;
+    if (GetProperty<std::string &>(
+            "omni_subop.sum_i64.overflow_policy", overflowPolicy)) {
+        ApplyOmniSubOpPolicyProperty(
+            "omni_subop.sum_i64.overflow_policy", overflowPolicy);
+    }
+    if (GetProperty<std::string &>(
+            "omni_subop.decimal_sum.overflow_policy", overflowPolicy)) {
+        ApplyOmniSubOpPolicyProperty(
+            "omni_subop.decimal_sum.overflow_policy", overflowPolicy);
+    }
+    std::string backend;
+    if (GetProperty<std::string &>("omni_subop.backend", backend)) {
+        if (backend == "auto") {
+            OmniSubOpV3SettingsInstance().backendPolicy = 0;
+        } else if (backend == "scalar") {
+            OmniSubOpV3SettingsInstance().backendPolicy = 1;
+        } else if (backend == "sve") {
+            OmniSubOpV3SettingsInstance().backendPolicy = 2;
+        } else if (backend == "neon") {
+            OmniSubOpV3SettingsInstance().backendPolicy = 3;
+        } else if (backend == "avx2") {
+            OmniSubOpV3SettingsInstance().backendPolicy = 4;
+        } else if (backend == "avx512") {
+            OmniSubOpV3SettingsInstance().backendPolicy = 5;
+        } else {
+            OmniSubOpV3SettingsInstance().backendPolicy = -1;
+        }
+    }
 
     // set the property hiveUdfPath
     std::string hiveUdfPropertyFilePath;
@@ -267,6 +407,112 @@ SupportDecimalPrecisionImprovementRule ConfigUtil::GetSupportDecimalPrecisionImp
 Policy *ConfigUtil::GetPolicy()
 {
     return g_properties.GetPolicy();
+}
+
+bool ConfigUtil::IsOmniSubOpAggregateV3Enabled()
+{
+    return OmniSubOpV3SettingsInstance().aggregateEnabled;
+}
+
+bool ConfigUtil::IsOmniSubOpSumI64V3Enabled()
+{
+    return OmniSubOpV3SettingsInstance().sumI64Enabled;
+}
+
+bool ConfigUtil::IsOmniSubOpCountV3Enabled()
+{
+    return OmniSubOpV3SettingsInstance().countEnabled;
+}
+
+bool ConfigUtil::IsOmniSubOpMinMaxI64V3Enabled()
+{
+    return OmniSubOpV3SettingsInstance().minMaxI64Enabled;
+}
+
+bool ConfigUtil::IsOmniSubOpDecimalSumV3Enabled()
+{
+    return OmniSubOpV3SettingsInstance().decimalSumEnabled;
+}
+
+int32_t ConfigUtil::GetOmniSubOpV3BackendPolicy()
+{
+    return OmniSubOpV3SettingsInstance().backendPolicy;
+}
+
+bool ConfigUtil::IsOmniSubOpV3MetricsEnabled()
+{
+    return OmniSubOpV3SettingsInstance().metricsEnabled;
+}
+
+int32_t ConfigUtil::GetOmniSubOpSumOverflowPolicy()
+{
+    return OmniSubOpV3SettingsInstance().sumOverflowPolicy;
+}
+
+int32_t ConfigUtil::GetOmniSubOpDecimalOverflowPolicy()
+{
+    return OmniSubOpV3SettingsInstance().decimalOverflowPolicy;
+}
+
+void ConfigUtil::SetOmniSubOpAggregateV3Enabled(bool enabled)
+{
+    OmniSubOpV3SettingsInstance().aggregateEnabled = enabled;
+}
+
+void ConfigUtil::SetOmniSubOpSumI64V3Enabled(bool enabled)
+{
+    OmniSubOpV3SettingsInstance().sumI64Enabled = enabled;
+}
+
+void ConfigUtil::SetOmniSubOpCountV3Enabled(bool enabled)
+{
+    OmniSubOpV3SettingsInstance().countEnabled = enabled;
+}
+
+void ConfigUtil::SetOmniSubOpMinMaxI64V3Enabled(bool enabled)
+{
+    OmniSubOpV3SettingsInstance().minMaxI64Enabled = enabled;
+}
+
+void ConfigUtil::SetOmniSubOpDecimalSumV3Enabled(bool enabled)
+{
+    OmniSubOpV3SettingsInstance().decimalSumEnabled = enabled;
+}
+
+void ConfigUtil::SetOmniSubOpV3BackendPolicy(int32_t backend)
+{
+    OmniSubOpV3SettingsInstance().backendPolicy = backend;
+}
+
+void ConfigUtil::SetOmniSubOpV3MetricsEnabled(bool enabled)
+{
+    OmniSubOpV3SettingsInstance().metricsEnabled = enabled;
+}
+
+void ConfigUtil::SetOmniSubOpSumCheckedPolicy(bool checked)
+{
+    OmniSubOpV3SettingsInstance().sumOverflowPolicy = checked ? 1 : 0;
+}
+
+void ConfigUtil::SetConfigPropertyForTest(
+    const std::string &key, const std::string &value)
+{
+    if (IsOmniSubOpBooleanProperty(key)) {
+        // Parse before mutating configMap so an invalid test input leaves the
+        // effective configuration unchanged.
+        ApplyOmniSubOpBooleanProperty(key, value);
+    }
+    configMap[key] = value;
+    if (!IsOmniSubOpBooleanProperty(key)) {
+        ApplyOmniSubOpPolicyProperty(key, value);
+    }
+}
+
+void ConfigUtil::ResetOmniSubOpPolicyConfigForTest()
+{
+    auto &settings = OmniSubOpV3SettingsInstance();
+    settings.sumOverflowPolicy = -2;
+    settings.decimalOverflowPolicy = -2;
 }
 
 Policy *ConfigUtil::InitializePolicy()

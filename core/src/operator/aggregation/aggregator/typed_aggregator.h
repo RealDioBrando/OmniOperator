@@ -7,8 +7,12 @@
 #include "aggregator.h"
 #include "operations_hash_aggregator.h"
 #include "operations_aggregator.h"
+#ifdef OMNI_SUBOP_ENABLED
+#include "omni_subop_aggregate_v3.h"
+#endif
 
 #include <memory>
+#include <utility>
 #include <cmath>
 #include <iomanip> // for setpercision
 
@@ -18,6 +22,8 @@
 namespace omniruntime {
 using namespace mem;
 namespace op {
+
+class AggregateV3PlanSet;
 using DecimalPartialResult = struct DecimalPartialResult {
     Decimal128 sum = 0;
     int64_t count = 0;
@@ -130,10 +136,47 @@ class TypedAggregator : public Aggregator {
 public:
     ~TypedAggregator() override = default;
 
+    // Control-plane binding; must run before the first aggregate batch.
+    void SetAggregateV3Plans(std::shared_ptr<AggregateV3PlanSet> plans)
+    {
+        aggregateV3Plans_ = std::move(plans);
+    }
+
+    const std::shared_ptr<AggregateV3PlanSet> &GetAggregateV3Plans() const
+    {
+        return aggregateV3Plans_;
+    }
+
+    bool ShouldTryAggregateV3() const
+    {
+#ifdef OMNI_SUBOP_ENABLED
+        return !aggregateV3Bypass_ && aggregateV3Plans_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    bool RequiresAggregateV3StateAlignment() const override
+    {
+        return ShouldTryAggregateV3();
+    }
+
+    const uint8_t *GetAggregateV3SelectedBytes() const
+    {
+        return aggregateV3SelectedBytes_;
+    }
+
+    const std::shared_ptr<NullsHelper> &GetAggregateV3NullMap(
+        const std::shared_ptr<NullsHelper> &fallback) const
+    {
+        return aggregateV3SelectionActive_ ? aggregateV3NullMap_ : fallback;
+    }
+
     // for no groupby aggregation
     void ProcessGroup(AggregateState *state, VectorBatch *vectorBatch, const int32_t rowOffset,
         const int32_t rowCount) override
     {
+        ClearAggregateV3Selection();
         curVectorBatch = vectorBatch;
         std::shared_ptr<NullsHelper> nullMap = nullptr;
         BaseVector *vector = GetVector(vectorBatch, rowOffset, rowCount, &nullMap);
@@ -144,6 +187,7 @@ public:
     void ProcessGroupFilter(AggregateState *state, VectorBatch *vectorBatch, const int32_t rowOffset,
         const int32_t filterIndex) override
     {
+        ClearAggregateV3Selection();
         curVectorBatch = vectorBatch;
         std::shared_ptr<NullsHelper> nullMap = nullptr;
 
@@ -155,9 +199,17 @@ public:
         if (needFilterJude) {
             auto *filterPtr = unsafe::UnsafeVector::GetRawValues(booleanVector);
             filterPtr += rowOffset;
-            // notSatisfiedArray can filter row which no need to aggregate
-            // the nullMap: true means null
-            // booleanVector: false means one row has been filtered
+#ifdef OMNI_SUBOP_ENABLED
+            if (aggregateV3Plans_ != nullptr &&
+                TryProcessAggregateSingle(aggregateV3Plans_, !inputRaw,
+                    state + aggStateOffset, vector, rowOffset, rowCount, nullMap,
+                    reinterpret_cast<const uint8_t *>(filterPtr), curVectorBatch,
+                    &channels)) {
+                return;
+            }
+#endif
+            // Build the row-null fallback mask only after v3 has declined the
+            // batch. The successful v3 path carries selection separately.
             auto notSatisfied = std::make_shared<NullsHelper>(std::make_shared<NullsBuffer>(rowCount));
             if (nullMap == nullptr) {
                 for (int32_t i = 0; i < rowCount; ++i) {
@@ -165,12 +217,13 @@ public:
                 }
             } else {
                 auto nullmapPtr = *nullMap;
-                nullmapPtr += rowOffset;
                 for (int32_t i = 0; i < rowCount; ++i) {
                     notSatisfied->SetNull(i, nullmapPtr[i] || not filterPtr[i]);
                 }
             }
+            aggregateV3Bypass_ = true;
             ProcessSingleInternal(state + aggStateOffset, vector, rowOffset, rowCount, notSatisfied);
+            aggregateV3Bypass_ = false;
         } else {
             // true/false meaning in nullmap is same with notSatisfiedArray
             // true means one row no need to aggregate
@@ -182,6 +235,7 @@ public:
     void ProcessGroup(std::vector<AggregateState *> &rowStates, VectorBatch *vectorBatch,
         const int32_t rowOffset) override
     {
+        ClearAggregateV3Selection();
         curVectorBatch = vectorBatch;
         std::shared_ptr<NullsHelper> nullMap = nullptr;
 
@@ -193,6 +247,7 @@ public:
     void ProcessGroupFilter(std::vector<AggregateState *> &rowStates, const size_t aggIdx, VectorBatch *vectorBatch,
         const int32_t filterOffset, const int32_t rowOffset) override
     {
+        ClearAggregateV3Selection();
         curVectorBatch = vectorBatch;
         std::shared_ptr<NullsHelper> nullMap = nullptr;
 
@@ -204,9 +259,15 @@ public:
         if (needFilterJude) {
             auto *filterPtr = unsafe::UnsafeVector::GetRawValues(booleanVector);
             filterPtr += rowOffset;
-            // notSatisfiedArray can filter row which no need to aggregate
-            // the nullMap: true means null
-            // booleanVector: false means one row has been filtered
+#ifdef OMNI_SUBOP_ENABLED
+            if (aggregateV3Plans_ != nullptr &&
+                TryProcessAggregateGrouped(aggregateV3Plans_, !inputRaw, rowStates,
+                    vector, rowOffset, nullMap, aggStateOffset,
+                    reinterpret_cast<const uint8_t *>(filterPtr), curVectorBatch,
+                    &channels)) {
+                return;
+            }
+#endif
             auto notSatisfied = std::make_shared<NullsHelper>(std::make_shared<NullsBuffer>(rowCount));
             if (nullMap == nullptr) {
                 for (int32_t i = 0; i < rowCount; ++i) {
@@ -214,12 +275,13 @@ public:
                 }
             } else {
                 auto nullmapPtr = *nullMap;
-                nullmapPtr += rowOffset;
                 for (int32_t i = 0; i < rowCount; ++i) {
                     notSatisfied->SetNull(i, nullmapPtr[i] || not filterPtr[i]);
                 }
             }
+            aggregateV3Bypass_ = true;
             ProcessGroupInternal(rowStates, vector, rowOffset, notSatisfied);
+            aggregateV3Bypass_ = false;
         } else {
             // true/false meaning in nullmap is same with notSatisfiedArray
             // true means one row no need to aggregate
@@ -351,6 +413,27 @@ protected:
 
 protected:
     VectorBatch *curVectorBatch = nullptr;
+
+    void SetAggregateV3Selection(const uint8_t *selectedBytes,
+        const std::shared_ptr<NullsHelper> &nullMap)
+    {
+        aggregateV3SelectedBytes_ = selectedBytes;
+        aggregateV3NullMap_ = nullMap;
+        aggregateV3SelectionActive_ = selectedBytes != nullptr;
+    }
+
+    void ClearAggregateV3Selection()
+    {
+        aggregateV3SelectedBytes_ = nullptr;
+        aggregateV3NullMap_ = nullptr;
+        aggregateV3SelectionActive_ = false;
+    }
+
+    std::shared_ptr<AggregateV3PlanSet> aggregateV3Plans_;
+    const uint8_t *aggregateV3SelectedBytes_ = nullptr;
+    bool aggregateV3SelectionActive_ = false;
+    bool aggregateV3Bypass_ = false;
+    std::shared_ptr<NullsHelper> aggregateV3NullMap_;
 
 private:
     template <typename OutType> OutType CastWithOverflowDecimalInput(const Decimal128 &val, bool &overflow)
