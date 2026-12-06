@@ -223,6 +223,20 @@ bool PlanCreationSucceeded(const char *operation, int32_t status)
     }
     ThrowAggregateFatal(operation, status);
 }
+
+template <typename Plan, typename Entry>
+bool PlanCreationSucceeded(const char *operation, int32_t status,
+    const Plan *plan, Entry entry)
+{
+    if (status == OMNI_SUBOP_AGG_OK && (plan == nullptr || entry == nullptr)) {
+        if (plan != nullptr) {
+            (void)omni_subop_aggregate_plan_release_v3(
+                reinterpret_cast<const OmniSubOpAggregatePlanHeader *>(plan));
+        }
+        ThrowAggregateFatal(operation, OMNI_SUBOP_AGG_INTERNAL_ERROR);
+    }
+    return PlanCreationSucceeded(operation, status);
+}
 constexpr int32_t kI64FlagOffset = static_cast<int32_t>(sizeof(int64_t));
 
 struct PlanCreationState {
@@ -324,7 +338,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForSum(
             omni_subop_provider_create_sum_i64_update_plan_v3(
                     provider->provider, overflowPolicy, ConfiguredBackendPolicy(),
                     ConfiguredPlanFlags(), &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_sum_i64_update_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_sum_i64_update_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -338,7 +352,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForSum(
             omni_subop_provider_create_sum_i64_merge_plan_v3(
                     provider->provider, overflowPolicy, ConfiguredBackendPolicy(),
                     ConfiguredPlanFlags(), &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_sum_i64_merge_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_sum_i64_merge_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -353,7 +367,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForSum(
         omni_subop_provider_create_sum_i64_extract_plan_v3(
                 provider->provider, overflowPolicy, ConfiguredBackendPolicy(),
                 ConfiguredPlanFlags(), &plan, &entry);
-    if (!PlanCreationSucceeded("omni_subop_provider_create_sum_i64_extract_plan_v3", createStatus)) {
+    if (!PlanCreationSucceeded("omni_subop_provider_create_sum_i64_extract_plan_v3", createStatus, plan, entry)) {
         return nullptr;
     }
     Entry e{};
@@ -384,7 +398,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForCount(
             omni_subop_provider_create_count_update_plan_v3(
                     provider->provider, mode, ConfiguredBackendPolicy(), ConfiguredPlanFlags(),
                     &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_count_update_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_count_update_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -398,7 +412,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForCount(
             omni_subop_provider_create_count_merge_plan_v3(
                     provider->provider, mode, ConfiguredBackendPolicy(), ConfiguredPlanFlags(),
                     &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_count_merge_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_count_merge_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -413,7 +427,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForCount(
         omni_subop_provider_create_count_extract_plan_v3(
                 provider->provider, mode, ConfiguredBackendPolicy(), ConfiguredPlanFlags(),
                 &plan, &entry);
-    if (!PlanCreationSucceeded("omni_subop_provider_create_count_extract_plan_v3", createStatus)) {
+    if (!PlanCreationSucceeded("omni_subop_provider_create_count_extract_plan_v3", createStatus, plan, entry)) {
         return nullptr;
     }
     Entry e{};
@@ -443,7 +457,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForMinMax(
             omni_subop_provider_create_min_max_i64_update_plan_v3(
                     provider->provider, kind, ConfiguredBackendPolicy(), ConfiguredPlanFlags(),
                     &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_min_max_i64_update_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_min_max_i64_update_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -457,7 +471,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForMinMax(
             omni_subop_provider_create_min_max_i64_merge_plan_v3(
                     provider->provider, kind, ConfiguredBackendPolicy(), ConfiguredPlanFlags(),
                     &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_min_max_i64_merge_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_min_max_i64_merge_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -472,7 +486,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForMinMax(
         omni_subop_provider_create_min_max_i64_extract_plan_v3(
                 provider->provider, kind, ConfiguredBackendPolicy(), ConfiguredPlanFlags(),
                 &plan, &entry);
-    if (!PlanCreationSucceeded("omni_subop_provider_create_min_max_i64_extract_plan_v3", createStatus)) {
+    if (!PlanCreationSucceeded("omni_subop_provider_create_min_max_i64_extract_plan_v3", createStatus, plan, entry)) {
         return nullptr;
     }
     Entry e{};
@@ -542,7 +556,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForDecimal(
                         static_cast<uint8_t>(precision), static_cast<uint8_t>(planScale),
                         static_cast<uint8_t>(planScale), ConfiguredBackendPolicy(),
                         ConfiguredPlanFlags(), &plan, &entry);
-            if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_i128_update_plan_v3", createStatus)) {
+            if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_i128_update_plan_v3", createStatus, plan, entry)) {
                 return nullptr;
             }
             Entry e{};
@@ -557,7 +571,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForDecimal(
                         static_cast<uint8_t>(precision), static_cast<uint8_t>(planScale),
                         static_cast<uint8_t>(planScale), ConfiguredBackendPolicy(),
                         ConfiguredPlanFlags(), &plan, &entry);
-            if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_i64_update_plan_v3", createStatus)) {
+            if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_i64_update_plan_v3", createStatus, plan, entry)) {
                 return nullptr;
             }
             Entry e{};
@@ -574,7 +588,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForDecimal(
                     static_cast<uint8_t>(precision), static_cast<uint8_t>(planScale),
                     static_cast<uint8_t>(planScale), ConfiguredBackendPolicy(),
                     ConfiguredPlanFlags(), &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_soa_merge_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_soa_merge_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -592,7 +606,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForDecimal(
                     static_cast<uint8_t>(precision), static_cast<uint8_t>(planScale),
                     static_cast<uint8_t>(planScale), ConfiguredBackendPolicy(),
                     ConfiguredPlanFlags(), &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_partial_extract_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_partial_extract_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -607,7 +621,7 @@ std::unique_ptr<AggregateV3PlanSet> CreatePlansForDecimal(
                     static_cast<uint8_t>(precision), static_cast<uint8_t>(planScale),
                     static_cast<uint8_t>(planScale), ConfiguredBackendPolicy(),
                     ConfiguredPlanFlags(), &plan, &entry);
-        if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_extract_plan_v3", createStatus)) {
+        if (!PlanCreationSucceeded("omni_subop_provider_create_decimal_sum_extract_plan_v3", createStatus, plan, entry)) {
             return nullptr;
         }
         Entry e{};
@@ -628,8 +642,7 @@ AggregateV3PlanSetPtr TryCreateAggregateV3Plans(
     bool outputPartial,
     bool isOverflowAsNull)
 {
-    if (outputTypes.GetSize() == 0 ||
-        !ConfigUtil::IsOmniSubOpAggregateV3Enabled()) {
+    if (outputTypes.GetSize() == 0) {
         return nullptr;
     }
 
@@ -647,6 +660,18 @@ AggregateV3PlanSetPtr TryCreateAggregateV3Plans(
     const bool policyRequiresV3 =
         (i64Sum && sumPolicy == OMNI_SUBOP_SUM_CHECKED) ||
         (decimalSum && decimalPolicy == OMNI_SUBOP_DECIMAL_STRICT_NULL);
+    const bool explicitPolicyRequiresV3 =
+        (i64Sum && sumPolicy == OMNI_SUBOP_SUM_CHECKED) ||
+        (decimalSum &&
+            ConfigUtil::GetOmniSubOpDecimalOverflowPolicy() == 1);
+
+    if (!ConfigUtil::IsOmniSubOpAggregateV3Enabled()) {
+        if (explicitPolicyRequiresV3) {
+            ThrowAggregateFatal("policy-required v3 global gate",
+                OMNI_SUBOP_AGG_INVALID_PLAN);
+        }
+        return nullptr;
+    }
 
     bool operatorEnabled = false;
     switch (aggregateType) {
@@ -667,6 +692,10 @@ AggregateV3PlanSetPtr TryCreateAggregateV3Plans(
         return nullptr;
     }
     if (!operatorEnabled) {
+        if (explicitPolicyRequiresV3) {
+            ThrowAggregateFatal("policy-required v3 family gate",
+                OMNI_SUBOP_AGG_INVALID_PLAN);
+        }
         return nullptr;
     }
 

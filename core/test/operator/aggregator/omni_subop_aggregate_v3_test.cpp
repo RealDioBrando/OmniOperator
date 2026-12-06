@@ -1838,6 +1838,43 @@ TEST_F(OmniSubOpAggregateV3Test, OmniSubOpBooleanConfigIsStrictAndFailClosed)
     EXPECT_TRUE(ConfigUtil::IsOmniSubOpSumI64V3Enabled());
 }
 
+TEST_F(OmniSubOpAggregateV3Test, PolicyRequiresV3RejectsDisabledGate)
+{
+    auto input = LongTypes();
+    auto output = LongTypes();
+    ConfigUtil::SetConfigPropertyForTest(
+        "omni_subop.sum_i64.overflow_policy", "checked");
+
+    ConfigUtil::SetOmniSubOpAggregateV3Enabled(false);
+    EXPECT_THROW(TryCreateAggregateV3Plans(OMNI_AGGREGATION_TYPE_SUM,
+                     *input, *output, true, false, false),
+        omniruntime::exception::OmniException);
+
+    ConfigUtil::SetOmniSubOpAggregateV3Enabled(true);
+    ConfigUtil::SetOmniSubOpSumI64V3Enabled(false);
+    EXPECT_THROW(TryCreateAggregateV3Plans(OMNI_AGGREGATION_TYPE_SUM,
+                     *input, *output, true, false, false),
+        omniruntime::exception::OmniException);
+
+    ConfigUtil::SetOmniSubOpSumI64V3Enabled(true);
+    ConfigUtil::SetConfigPropertyForTest(
+        "omni_subop.sum_i64.overflow_policy", "wrap");
+    auto decimalInput = DecimalTypes(Decimal128Type(38, 0));
+    auto decimalOutput = DecimalTypes(Decimal128Type(38, 0));
+    ConfigUtil::SetConfigPropertyForTest(
+        "omni_subop.decimal_sum.overflow_policy", "strict_null");
+
+    ConfigUtil::SetOmniSubOpAggregateV3Enabled(false);
+    EXPECT_THROW(TryCreateAggregateV3Plans(OMNI_AGGREGATION_TYPE_SUM,
+                     *decimalInput, *decimalOutput, true, false, true),
+        omniruntime::exception::OmniException);
+
+    ConfigUtil::SetOmniSubOpAggregateV3Enabled(true);
+    ConfigUtil::SetOmniSubOpDecimalSumV3Enabled(false);
+    EXPECT_THROW(TryCreateAggregateV3Plans(OMNI_AGGREGATION_TYPE_SUM,
+                     *decimalInput, *decimalOutput, true, false, true),
+        omniruntime::exception::OmniException);
+}
 TEST_F(OmniSubOpAggregateV3Test, FallbackAndFatalStatus)
 {
     auto input = LongTypes();
@@ -1878,6 +1915,145 @@ TEST_F(OmniSubOpAggregateV3Test, FallbackAndFatalStatus)
     fallback->ExtractValues(fallbackState.get(), extractOutputs, 0);
     EXPECT_EQ(extractFallback.GetValue(0), 3);
     ClearAggregateV3FaultStatusForTest();
+}
+
+TEST_F(OmniSubOpAggregateV3Test, CheckedSumSingleGroupUsesRunningAccumulator)
+{
+    // D4 follows Ray optimization > native engine > SubOp extension. Checked
+    // SUM mutates and checks the actual running state row by row; it does not
+    // reduce a detached delta and does not compute an exact-total sum.
+    ConfigUtil::SetConfigPropertyForTest(
+        "omni_subop.sum_i64.overflow_policy", "checked");
+    auto input = LongTypes();
+    auto output = LongTypes();
+    SumSparkAggregatorFactory factory;
+    std::vector<int32_t> channels{0};
+
+    auto checked = factory.CreateAggregator(
+        *input, *output, channels, true, false, false);
+    BindPlans(checked, OMNI_AGGREGATION_TYPE_SUM, *input, *output, true, false);
+    auto checkedState = MakeState(checked);
+    *reinterpret_cast<int64_t *>(checkedState.get()) = -1;
+    checkedState.get()[sizeof(int64_t)] =
+        static_cast<AggregateState>(AggValueState::NORMAL);
+    auto cancellationValues = MakeLongInput(
+        {std::numeric_limits<int64_t>::max(), 1});
+    EXPECT_NO_THROW(checked->ProcessGroup(checkedState.get(),
+        MakeBatch(cancellationValues.release(), 2), 0, 2));
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(checkedState.get()),
+        std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(checkedState.get()[sizeof(int64_t)],
+        static_cast<AggregateState>(AggValueState::NORMAL));
+
+    // A separate ProcessGroup call must continue from the same running state.
+    auto crossBatch = factory.CreateAggregator(
+        *input, *output, channels, true, false, false);
+    BindPlans(crossBatch, OMNI_AGGREGATION_TYPE_SUM,
+        *input, *output, true, false);
+    auto crossBatchState = MakeState(crossBatch);
+    *reinterpret_cast<int64_t *>(crossBatchState.get()) = -1;
+    crossBatchState.get()[sizeof(int64_t)] =
+        static_cast<AggregateState>(AggValueState::NORMAL);
+    auto firstCancellation = MakeLongInput(
+        {std::numeric_limits<int64_t>::max()});
+    EXPECT_NO_THROW(crossBatch->ProcessGroup(crossBatchState.get(),
+        MakeBatch(firstCancellation.release(), 1), 0, 1));
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(crossBatchState.get()),
+        std::numeric_limits<int64_t>::max() - 1);
+    auto secondCancellation = MakeLongInput({1});
+    EXPECT_NO_THROW(crossBatch->ProcessGroup(crossBatchState.get(),
+        MakeBatch(secondCancellation.release(), 1), 0, 1));
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(crossBatchState.get()),
+        std::numeric_limits<int64_t>::max());
+
+    auto overflow = factory.CreateAggregator(
+        *input, *output, channels, true, false, false);
+    BindPlans(overflow, OMNI_AGGREGATION_TYPE_SUM, *input, *output, true, false);
+    auto overflowState = MakeState(overflow);
+    *reinterpret_cast<int64_t *>(overflowState.get()) =
+        std::numeric_limits<int64_t>::max();
+    overflowState.get()[sizeof(int64_t)] =
+        static_cast<AggregateState>(AggValueState::NORMAL);
+    auto overflowValues = MakeLongInput({1, -1});
+    EXPECT_THROW(overflow->ProcessGroup(overflowState.get(),
+                     MakeBatch(overflowValues.release(), 2), 0, 2),
+        omniruntime::exception::OmniException);
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(overflowState.get()),
+        std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(overflowState.get()[sizeof(int64_t)],
+        static_cast<AggregateState>(AggValueState::NORMAL));
+
+    // {1,-2} distinguishes stop-on-first-overflow from replaying the later row
+    // after storing the wrapped overflow value.
+    auto noReplay = factory.CreateAggregator(
+        *input, *output, channels, true, false, false);
+    BindPlans(noReplay, OMNI_AGGREGATION_TYPE_SUM,
+        *input, *output, true, false);
+    auto noReplayState = MakeState(noReplay);
+    *reinterpret_cast<int64_t *>(noReplayState.get()) =
+        std::numeric_limits<int64_t>::max();
+    noReplayState.get()[sizeof(int64_t)] =
+        static_cast<AggregateState>(AggValueState::NORMAL);
+    auto noReplayValues = MakeLongInput({1, -2});
+    EXPECT_THROW(noReplay->ProcessGroup(noReplayState.get(),
+                     MakeBatch(noReplayValues.release(), 2), 0, 2),
+        omniruntime::exception::OmniException);
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(noReplayState.get()),
+        std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(noReplayState.get()[sizeof(int64_t)],
+        static_cast<AggregateState>(AggValueState::NORMAL));
+
+    // Single-group merge follows the same running-accumulator rule.
+    auto merge = factory.CreateAggregator(
+        *input, *output, channels, false, false, false);
+    BindPlans(merge, OMNI_AGGREGATION_TYPE_SUM, *input, *output, false, false);
+    auto mergeState = MakeState(merge);
+    *reinterpret_cast<int64_t *>(mergeState.get()) = -1;
+    mergeState.get()[sizeof(int64_t)] =
+        static_cast<AggregateState>(AggValueState::NORMAL);
+    auto mergeValues = MakeLongInput(
+        {std::numeric_limits<int64_t>::max(), 1});
+    EXPECT_NO_THROW(merge->ProcessGroup(mergeState.get(),
+        MakeBatch(mergeValues.release(), 2), 0, 2));
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(mergeState.get()),
+        std::numeric_limits<int64_t>::max());
+
+    auto mergeOverflow = factory.CreateAggregator(
+        *input, *output, channels, false, false, false);
+    BindPlans(mergeOverflow, OMNI_AGGREGATION_TYPE_SUM, *input, *output,
+        false, false);
+    auto mergeOverflowState = MakeState(mergeOverflow);
+    *reinterpret_cast<int64_t *>(mergeOverflowState.get()) =
+        std::numeric_limits<int64_t>::max();
+    mergeOverflowState.get()[sizeof(int64_t)] =
+        static_cast<AggregateState>(AggValueState::NORMAL);
+    auto mergeOverflowValues = MakeLongInput({1, -1});
+    EXPECT_THROW(mergeOverflow->ProcessGroup(mergeOverflowState.get(),
+                     MakeBatch(mergeOverflowValues.release(), 2), 0, 2),
+        omniruntime::exception::OmniException);
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(mergeOverflowState.get()),
+        std::numeric_limits<int64_t>::max());
+
+    // The no-plan/native path remains modular for the same sequences.
+    auto native = factory.CreateAggregator(
+        *input, *output, channels, true, false, false);
+    auto nativeState = MakeState(native);
+    *reinterpret_cast<int64_t *>(nativeState.get()) = -1;
+    nativeState.get()[sizeof(int64_t)] =
+        static_cast<AggregateState>(AggValueState::NORMAL);
+    auto nativeCancellationValues = MakeLongInput(
+        {std::numeric_limits<int64_t>::max(), 1});
+    EXPECT_NO_THROW(native->ProcessGroup(nativeState.get(),
+        MakeBatch(nativeCancellationValues.release(), 2), 0, 2));
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(nativeState.get()),
+        std::numeric_limits<int64_t>::max());
+    auto nativeOverflowValues = MakeLongInput({1, -1});
+    EXPECT_NO_THROW(native->ProcessGroup(nativeState.get(),
+        MakeBatch(nativeOverflowValues.release(), 2), 0, 2));
+    EXPECT_EQ(*reinterpret_cast<int64_t *>(nativeState.get()),
+        std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(nativeState.get()[sizeof(int64_t)],
+        static_cast<AggregateState>(AggValueState::NORMAL));
 }
 
 TEST_F(OmniSubOpAggregateV3Test, CheckedSumPolicy)
@@ -1938,11 +2114,12 @@ TEST_F(OmniSubOpAggregateV3Test, DecimalStrictOverflowPolicy)
     auto agg = factory.CreateAggregator(*input, *output, channels, true, false, true);
     BindPlans(agg, OMNI_AGGREGATION_TYPE_SUM, *input, *output, true, false, true);
     auto state = MakeState(agg);
-    auto values = std::make_unique<Vector<Decimal128>>(2, OMNI_DECIMAL128);
-    values->SetValue(0, Decimal128(std::numeric_limits<int64_t>::max(),
-        std::numeric_limits<uint64_t>::max()));
-    values->SetValue(1, Decimal128(1));
-    agg->ProcessGroup(state.get(), MakeBatch(values.release(), 2), 0, 2);
+    auto values = std::make_unique<Vector<Decimal128>>(4, OMNI_DECIMAL128);
+    values->SetValue(0, Decimal128("99999999999999999999999999999999999999"));
+    values->SetValue(1, Decimal128("99999999999999999999999999999999999999"));
+    values->SetValue(2, Decimal128("99999999999999999999999999999999999999"));
+    values->SetValue(3, Decimal128("99999999999999999999999999999999999999"));
+    agg->ProcessGroup(state.get(), MakeBatch(values.release(), 4), 0, 4);
     Vector<Decimal128> result(1);
     std::vector<BaseVector *> outputs{&result};
     agg->ExtractValues(state.get(), outputs, 0);
@@ -1952,21 +2129,20 @@ TEST_F(OmniSubOpAggregateV3Test, DecimalStrictOverflowPolicy)
         "omni_subop.decimal_sum.overflow_policy", "wrap_track");
     auto wrapped = factory.CreateAggregator(
         *input, *output, channels, true, false, true);
-    BindPlans(wrapped, OMNI_AGGREGATION_TYPE_SUM,
+    auto wrappedPlans = BindPlans(wrapped, OMNI_AGGREGATION_TYPE_SUM,
         *input, *output, true, false, true);
     auto wrappedState = MakeState(wrapped);
-    auto wrappedValues = std::make_unique<Vector<Decimal128>>(2, OMNI_DECIMAL128);
-    wrappedValues->SetValue(0, Decimal128(std::numeric_limits<int64_t>::max(),
-        std::numeric_limits<uint64_t>::max()));
-    wrappedValues->SetValue(1, Decimal128(1));
-    wrapped->ProcessGroup(wrappedState.get(),
-        MakeBatch(wrappedValues.release(), 2), 0, 2);
+    auto wrappedValues = std::make_unique<Vector<Decimal128>>(3, OMNI_DECIMAL128);
+    wrappedValues->SetValue(0, Decimal128("99999999999999999999999999999999999999"));
+    wrappedValues->SetValue(1, Decimal128("99999999999999999999999999999999999999"));
+    wrappedValues->SetValue(2, Decimal128("-99999999999999999999999999999999999999"));
+    wrapped->ProcessGroup(wrappedState.get(), MakeBatch(wrappedValues.release(), 3), 0, 3);
     Vector<Decimal128> wrappedResult(1);
     std::vector<BaseVector *> wrappedOutputs{&wrappedResult};
     wrapped->ExtractValues(wrappedState.get(), wrappedOutputs, 0);
+    EXPECT_GT(GetAggregateV3DecimalExtractScratchCapacityForTest(wrappedPlans), 0U);
     EXPECT_FALSE(wrappedResult.IsNull(0));
-    EXPECT_EQ(wrappedResult.GetValue(0), Decimal128(0));
-
+    EXPECT_EQ(wrappedResult.GetValue(0), Decimal128("99999999999999999999999999999999999999"));
     ConfigUtil::SetConfigPropertyForTest(
         "omni_subop.decimal_sum.overflow_policy", "invalid_value");
     EXPECT_THROW(TryCreateAggregateV3Plans(OMNI_AGGREGATION_TYPE_SUM,
